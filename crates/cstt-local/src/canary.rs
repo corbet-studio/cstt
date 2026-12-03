@@ -34,7 +34,7 @@ pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f32 {
 /// Run the encoder path of Moonshine (encoder, adapter and cross-attention
 /// projection, whichever accelerator `s` is on) on the canary and compare it
 /// with the CPU's answer (kept per pack in `moonshine.rs`).
-pub(crate) fn moonshine(s: &dyn chws::Session, cfg: &Config) -> Result<String, String> {
+pub(crate) fn moonshine(s: &chws::ModelSet, cfg: &Config) -> Result<String, String> {
     moonshine::load_weights(s)?;
     let f = features(64, cfg.encoder_dim);
     let got = moonshine::encoder_summary(s, cfg, &f)?;

@@ -15,11 +15,10 @@
 
 use crate::Options;
 use crate::cache::{FileSpec, Pack, PackExt};
-use crate::multi::Parts;
 use crate::tensors::{argmax_logprob, err, f32t, get_f32, get_i64, i64t, take};
-use chws::select::{self, Selection};
+use chws::select::{ModelSet, Selection, select_set};
 use chws::tensor::Tensor;
-use chws::{OpenOptions, Platform, Session};
+use chws::{OpenOptions, Platform};
 use cstt::{Error, Result, Session as CsttSession, SpeechModel, Token, Transcript};
 use std::path::Path;
 use std::sync::Arc;
@@ -347,7 +346,7 @@ pub(crate) struct Cross {
 /// Encoder, adapter and cross-attention projection for all features of an
 /// utterance, through the parts of `s`. Used by the driver and by the canary.
 pub(crate) fn encode_with(
-    s: &dyn Session,
+    s: &ModelSet,
     c: &Config,
     features: &[f32],
 ) -> std::result::Result<Option<Cross>, String> {
@@ -362,31 +361,30 @@ pub(crate) fn encode_with(
     )?;
     let valid = f32t(&[16], vec![0.0; 16])?;
     let mut out = s.run(
+        "encoder",
         &[
-            ("encoder/features", &features),
-            ("encoder/cache", &cache),
-            ("encoder/cache_valid", &valid),
+            ("features", &features),
+            ("cache", &cache),
+            ("cache_valid", &valid),
         ],
-        &["encoder/encoded"],
+        &["encoded"],
     )?;
-    let encoded = take(&mut out, "encoder/encoded")?;
+    let encoded = take(&mut out, "encoded")?;
     let pos = i64t(&[1], vec![0])?;
     let mut out = s.run(
-        &[("adapter/encoded", &encoded), ("adapter/pos_offset", &pos)],
-        &["adapter/memory"],
+        "adapter",
+        &[("encoded", &encoded), ("pos_offset", &pos)],
+        &["memory"],
     )?;
-    let memory = take(&mut out, "adapter/memory")?;
+    let memory = take(&mut out, "memory")?;
     let mem_len = memory.shape.get(1).copied().unwrap_or(0);
     if mem_len == 0 {
         return Ok(None);
     }
-    let mut out = s.run(
-        &[("cross_kv/memory", &memory)],
-        &["cross_kv/k_cross", "cross_kv/v_cross"],
-    )?;
+    let mut out = s.run("cross_kv", &[("memory", &memory)], &["k_cross", "v_cross"])?;
     Ok(Some(Cross {
-        k: take(&mut out, "cross_kv/k_cross")?,
-        v: take(&mut out, "cross_kv/v_cross")?,
+        k: take(&mut out, "k_cross")?,
+        v: take(&mut out, "v_cross")?,
         mem_len,
     }))
 }
@@ -395,37 +393,23 @@ pub(crate) fn encode_with(
 pub(crate) struct Inner {
     cfg: Config,
     vocab: Vocab,
-    session: Box<dyn Session>,
-    /// The frontend's weight tensors, named as the frontend's inputs
-    /// (`frontend/...`), read once from the `weights` part.
+    session: ModelSet,
+    /// The frontend's weight tensors, named as the frontend's inputs, read
+    /// once from the `weights` part.
     frontend_weights: Vec<(String, Tensor)>,
 }
 
 /// The frontend's weights: they ship as a second model whose outputs are the
 /// weight tensors; they are read once and passed as inputs on every run,
-/// named as the frontend's inputs (`frontend/...`). Part of the canary too,
-/// so an accelerator that cannot run the weights model is refused.
-pub(crate) fn load_weights(s: &dyn Session) -> std::result::Result<Vec<(String, Tensor)>, String> {
-    let names: Vec<String> = s
-        .outputs()
-        .into_iter()
-        .map(|i| i.name)
-        .filter(|n| n.starts_with("weights/"))
-        .collect();
-    let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
-    Ok(s.run(&[], &wanted)?
-        .into_iter()
-        .map(|(n, t)| (n.replacen("weights/", "frontend/", 1), t))
-        .collect())
+/// named as the frontend's inputs. Part of the canary too, so an accelerator
+/// that cannot run the weights model is refused.
+pub(crate) fn load_weights(s: &ModelSet) -> std::result::Result<Vec<(String, Tensor)>, String> {
+    s.run("weights", &[], &[])
 }
 
 impl Inner {
-    fn new(
-        cfg: Config,
-        vocab: Vocab,
-        session: Box<dyn Session>,
-    ) -> std::result::Result<Inner, String> {
-        let frontend_weights = load_weights(session.as_ref())?;
+    fn new(cfg: Config, vocab: Vocab, session: ModelSet) -> std::result::Result<Inner, String> {
+        let frontend_weights = load_weights(&session)?;
         Ok(Inner {
             cfg,
             vocab,
@@ -435,7 +419,7 @@ impl Inner {
     }
 
     fn encode(&self, features: &[f32]) -> std::result::Result<Option<Cross>, String> {
-        encode_with(self.session.as_ref(), &self.cfg, features)
+        encode_with(&self.session, &self.cfg, features)
     }
 
     /// Greedy decoding with the self-attention cache.
@@ -450,18 +434,19 @@ impl Inner {
         for _ in 0..=max_tokens {
             let tok = i64t(&[1, 1], vec![token])?;
             let mut out = self.session.run(
+                "decoder",
                 &[
-                    ("decoder/token", &tok),
-                    ("decoder/k_self", &k_self),
-                    ("decoder/v_self", &v_self),
-                    ("decoder/out_k_cross", &cross.k),
-                    ("decoder/out_v_cross", &cross.v),
+                    ("token", &tok),
+                    ("k_self", &k_self),
+                    ("v_self", &v_self),
+                    ("out_k_cross", &cross.k),
+                    ("out_v_cross", &cross.v),
                 ],
-                &["decoder/logits", "decoder/out_k_self", "decoder/out_v_self"],
+                &["logits", "out_k_self", "out_v_self"],
             )?;
-            let (id, lp) = argmax_logprob(get_f32(&out, "decoder/logits")?);
-            k_self = take(&mut out, "decoder/out_k_self")?;
-            v_self = take(&mut out, "decoder/out_v_self")?;
+            let (id, lp) = argmax_logprob(get_f32(&out, "logits")?);
+            k_self = take(&mut out, "out_k_self")?;
+            v_self = take(&mut out, "out_v_self")?;
             if id as i64 == c.eos_id {
                 break;
             }
@@ -534,16 +519,17 @@ impl Inner {
         let tok = i64t(&[1, tokens.len()], tokens.to_vec())?;
         let empty = f32t(&cache_shape, Vec::new())?;
         let out = self.session.run(
+            "decoder",
             &[
-                ("decoder/token", &tok),
-                ("decoder/k_self", &empty),
-                ("decoder/v_self", &empty),
-                ("decoder/out_k_cross", &cross.k),
-                ("decoder/out_v_cross", &cross.v),
+                ("token", &tok),
+                ("k_self", &empty),
+                ("v_self", &empty),
+                ("out_k_cross", &cross.k),
+                ("out_v_cross", &cross.v),
             ],
-            &["decoder/logits"],
+            &["logits"],
         )?;
-        Ok(get_f32(&out, "decoder/logits")?.to_vec())
+        Ok(get_f32(&out, "logits")?.to_vec())
     }
 }
 
@@ -574,21 +560,21 @@ impl Moonshine {
             Vocab::parse(&std::fs::read(dir.join("tokenizer.bin")).map_err(|e| model(err(e)))?)
                 .map_err(model)?;
         let onnx = cnnx::Cnnx::new();
-        let parts = Parts {
-            inner: &onnx,
-            files: PARTS,
-        };
+        let files: Vec<(&str, std::path::PathBuf)> =
+            PARTS.iter().map(|(p, f)| (*p, dir.join(f))).collect();
+        let files: Vec<(&str, &Path)> = files.iter().map(|(p, f)| (*p, f.as_path())).collect();
         let open = OpenOptions {
             threads: opts.threads,
             profile: None,
         };
-        let verify = |s: &dyn Session| crate::canary::moonshine(s, &cfg);
-        let (session, selection) = select::select(
-            crate::effective(opts.device),
+        let verify = |s: &ModelSet, _a: chws::Accelerator| crate::canary::moonshine(s, &cfg);
+        let (session, selection) = select_set(
+            opts.device,
             Platform::current(),
-            &parts,
-            &dir.join("encoder.ort"),
+            &onnx,
+            &files,
             &open,
+            &crate::select_options(),
             &verify,
         )
         .map_err(|s| Error::Device(s.why()))?;
@@ -654,34 +640,34 @@ impl MoonshineSession {
         let conv2 = f32t(&[1, c.c1, 4], self.conv2.clone())?;
         let frame_count = i64t(&[1], vec![self.frame_count])?;
         let mut inputs: Vec<(&str, &Tensor)> = vec![
-            ("frontend/audio_chunk", &audio),
-            ("frontend/sample_buffer", &sample_buffer),
-            ("frontend/sample_len", &sample_len),
-            ("frontend/conv1_buffer", &conv1),
-            ("frontend/conv2_buffer", &conv2),
-            ("frontend/frame_count", &frame_count),
+            ("audio_chunk", &audio),
+            ("sample_buffer", &sample_buffer),
+            ("sample_len", &sample_len),
+            ("conv1_buffer", &conv1),
+            ("conv2_buffer", &conv2),
+            ("frame_count", &frame_count),
         ];
         for (name, t) in &inner.frontend_weights {
             inputs.push((name.as_str(), t));
         }
         let out = inner.session.run(
+            "frontend",
             &inputs,
             &[
-                "frontend/features",
-                "frontend/sample_buffer_out",
-                "frontend/sample_len_out",
-                "frontend/conv1_buffer_out",
-                "frontend/conv2_buffer_out",
-                "frontend/frame_count_out",
+                "features",
+                "sample_buffer_out",
+                "sample_len_out",
+                "conv1_buffer_out",
+                "conv2_buffer_out",
+                "frame_count_out",
             ],
         )?;
-        self.features
-            .extend_from_slice(get_f32(&out, "frontend/features")?);
-        self.sample_buffer = get_f32(&out, "frontend/sample_buffer_out")?.to_vec();
-        self.sample_len = get_i64(&out, "frontend/sample_len_out")?[0];
-        self.conv1 = get_f32(&out, "frontend/conv1_buffer_out")?.to_vec();
-        self.conv2 = get_f32(&out, "frontend/conv2_buffer_out")?.to_vec();
-        self.frame_count = get_i64(&out, "frontend/frame_count_out")?[0];
+        self.features.extend_from_slice(get_f32(&out, "features")?);
+        self.sample_buffer = get_f32(&out, "sample_buffer_out")?.to_vec();
+        self.sample_len = get_i64(&out, "sample_len_out")?[0];
+        self.conv1 = get_f32(&out, "conv1_buffer_out")?.to_vec();
+        self.conv2 = get_f32(&out, "conv2_buffer_out")?.to_vec();
+        self.frame_count = get_i64(&out, "frame_count_out")?[0];
         Ok(())
     }
 
@@ -779,7 +765,7 @@ impl SpeechModel for Moonshine {
 /// Used by the canary: a short summary of the encoder path for `features`
 /// (the mean over positions of 16 values of the first layer's cross keys).
 pub(crate) fn encoder_summary(
-    s: &dyn Session,
+    s: &ModelSet,
     c: &Config,
     features: &[f32],
 ) -> std::result::Result<Vec<f32>, String> {
@@ -900,7 +886,7 @@ mod tests {
             };
             let c = &m.inner.cfg;
             let f = crate::canary::features(64, c.encoder_dim);
-            let got = encoder_summary(m.inner.session.as_ref(), c, &f).unwrap();
+            let got = encoder_summary(&m.inner.session, c, &f).unwrap();
             eprintln!("{lang}: {got:?}");
             if let Some(w) = want {
                 assert!(crate::canary::cosine(&got, w) > 0.9999);

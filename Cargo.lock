@@ -147,7 +147,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "chws"
 version = "0.0.0"
-source = "git+https://git.corbet.ch/corbet-ai/chws.git?rev=8a4a2a0#8a4a2a001815a5af1c071bd4f0beaeba365cd678"
+source = "git+https://git.corbet.ch/corbet-ai/chws.git?rev=f0cfdbd#f0cfdbdbeda2a25080f6033caa0da4c3298b13c4"
 dependencies = [
  "sha2",
  "ureq",
@@ -156,7 +156,7 @@ dependencies = [
 [[package]]
 name = "cnnx"
 version = "0.0.0"
-source = "git+https://git.corbet.ch/corbet-ai/chws.git?rev=8a4a2a0#8a4a2a001815a5af1c071bd4f0beaeba365cd678"
+source = "git+https://git.corbet.ch/corbet-ai/chws.git?rev=f0cfdbd#f0cfdbdbeda2a25080f6033caa0da4c3298b13c4"
 dependencies = [
  "chws",
  "half",

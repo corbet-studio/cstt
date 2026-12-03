@@ -2,9 +2,11 @@
 // Copyright 2026 Julian Y. Richard Corbet
 
 //! Model files. The store itself is `chws::store` (explicit fetch, checksum
-//! while writing, offline afterwards); this module keeps the names and calls
-//! cstt always had: [`Pack`] and [`FileSpec`] are chws's types, and
-//! [`PackExt`] gives a pack the methods that take a cache directory.
+//! while writing, offline afterwards); [`Pack`] and [`FileSpec`] are chws's
+//! types. [`PackExt`] is kept so that callers written against the first port
+//! still compile: it gives a pack the calls it had then, returning cstt's own
+//! error type, over chws's `dir_in`, `is_cached_in`, `locate_in`, `fetch_in`
+//! and `verify_in`.
 
 pub use chws::store::{FileSpec, Pack};
 use chws::store::{Store, StoreError};
@@ -35,20 +37,20 @@ pub trait PackExt {
 
 impl PackExt for Pack {
     fn dir(&self, cache: &Path) -> PathBuf {
-        Store::at(cache).dir(self)
+        self.dir_in(cache)
     }
 
     fn is_cached(&self, cache: &Path) -> bool {
-        Store::at(cache).is_cached(self)
+        self.is_cached_in(cache)
     }
 
     fn locate(&self, cache: &Path) -> cstt::Result<PathBuf> {
-        Store::at(cache).locate(self).map_err(error)
+        self.locate_in(cache).map_err(error)
     }
 
     #[cfg(feature = "download")]
     fn download(&self, cache: &Path) -> cstt::Result<PathBuf> {
-        Store::at(cache).fetch(self).map_err(error)
+        self.fetch_in(cache).map_err(error)
     }
 
     #[cfg(not(feature = "download"))]
@@ -59,7 +61,7 @@ impl PackExt for Pack {
     }
 
     fn verify(&self, cache: &Path) -> cstt::Result<()> {
-        Store::at(cache).verify(self).map_err(error)
+        self.verify_in(cache).map_err(error)
     }
 }
 

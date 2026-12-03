@@ -20,11 +20,12 @@ Device selection, the probe, the model store and the ONNX back end are the
 common layer `chws` and `cnnx` (https://git.corbet.ch/corbet-ai/chws.git, pinned
 by revision in the workspace `Cargo.toml`), shared with `cmbd` and `ctts`.
 `cstt-local` keeps only what is its own: the model drivers (`moonshine.rs`,
-`whisper.rs`, `silero.rs`), the DSP (`logmel.rs`), the canary, and `multi.rs`,
-which presents a model of several files as one session so that one canary covers
-the whole chain (see `docs/CHWS-GAPS.md` for what chws would need to make that
-unnecessary). The public paths `cstt_local::{device, probe, select}` are
-re-exports of chws.
+`whisper.rs`, `silero.rs`), the DSP (`logmel.rs`) and the canary. A model of
+several files is selected with `chws::select_set`, so one canary covers the whole
+chain and all files end up on one accelerator. `auto` is `AutoPolicy::CpuOnly`
+for these models (`cstt_local::AUTO_POLICY`, with the measurement in
+MEASUREMENTS.md). The public paths `cstt_local::{device, probe, select}` are
+re-exports of chws. What was asked of chws on the way is in `CHWS-GAPS.md`.
 
 ## What the canary is here
 
@@ -46,7 +47,7 @@ millisecond; a GPU round trip would cost more).
 See MEASUREMENTS.md, section "Accelerators", for what ran on this machine:
 the RX 6800 through WebGPU, where Moonshine fails to open (and `auto` fell back
 to the CPU) and Whisper Tiny runs three times slower than on 4 CPU threads. For
-that reason `cstt_local::AUTO_USES_ACCELERATORS` is `false`: `auto` is the CPU
+that reason `cstt_local::AUTO_POLICY` is `CpuOnly`: `auto` is the CPU
 for these models, and `gpu`/`npu`/a named accelerator are honoured.
 Paths that never ran on real hardware in this work: CUDA, OpenVINO (NPU and
 GPU), DirectML, Core ML, QNN, MIGraphX. They are compiled by features and

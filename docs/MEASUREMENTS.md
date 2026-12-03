@@ -173,7 +173,7 @@ The decode loop makes a round trip per token, so for a phrase a second long the
 transfers cost more than the arithmetic saves, and the numbers differ slightly
 between devices (WER 23.5 against 25.3 %), which the finite-output canary of
 Whisper cannot see (Moonshine's canary compares with the CPU's recorded
-numbers). Decision, in `cstt_local::AUTO_USES_ACCELERATORS`: **`auto` means the
+numbers). Decision, in `cstt_local::AUTO_POLICY` (`CpuOnly`): **`auto` means the
 CPU for these models**; `gpu`, `npu` and a named accelerator are honoured. NPU,
 CUDA, OpenVINO, DirectML, Core ML, QNN and MIGraphX never ran here: no such
 hardware or runtime build on this machine.

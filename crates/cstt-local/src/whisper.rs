@@ -13,11 +13,10 @@
 use crate::Options;
 use crate::cache::{FileSpec, Pack, PackExt};
 use crate::logmel::{self, LogMel};
-use crate::multi::Parts;
 use crate::tensors::{argmax_logprob, err, f32t, get_f32, i64t, take};
-use chws::select::{self, Selection};
+use chws::select::{ModelSet, Selection, select_set};
 use chws::tensor::{Data, Tensor};
-use chws::{OpenOptions, Platform, Session};
+use chws::{OpenOptions, Platform};
 use cstt::{Error, Result, Session as CsttSession, SpeechModel, Token, Transcript};
 use std::collections::HashMap;
 use std::path::Path;
@@ -76,11 +75,8 @@ const HEADS: usize = 6;
 const HEAD_DIM: usize = 64;
 const ENC_LEN: usize = 1500;
 
-/// The two files of the model, parts of one session.
-const PARTS: &[(&str, &str)] = &[("encoder", "encoder.onnx"), ("decoder", "decoder.onnx")];
-
 pub(crate) struct Inner {
-    session: Box<dyn Session>,
+    session: ModelSet,
     tokenizer: Tokenizer,
     suppress: Vec<usize>,
     lang_ids: Vec<(String, i64)>,
@@ -88,17 +84,14 @@ pub(crate) struct Inner {
 }
 
 /// The encoder on `pcm` (any length up to 30 s), through the parts of `s`.
-fn encode_with(
-    s: &dyn Session,
-    logmel: &LogMel,
-    pcm: &[f32],
-) -> std::result::Result<Tensor, String> {
+fn encode_with(s: &ModelSet, logmel: &LogMel, pcm: &[f32]) -> std::result::Result<Tensor, String> {
     let mel = f32t(&[1, logmel::N_MELS, logmel::FRAMES], logmel.compute(pcm))?;
     let mut out = s.run(
-        &[("encoder/input_features", &mel)],
-        &["encoder/last_hidden_state"],
+        "encoder",
+        &[("input_features", &mel)],
+        &["last_hidden_state"],
     )?;
-    let hidden = take(&mut out, "encoder/last_hidden_state")?;
+    let hidden = take(&mut out, "last_hidden_state")?;
     if hidden.shape.get(1) != Some(&ENC_LEN) {
         return Err(format!("encoder returned {:?} frames", hidden.shape.get(1)));
     }
@@ -122,7 +115,7 @@ impl Inner {
     fn new(
         dir: &Path,
         languages: &[String],
-        session: Box<dyn Session>,
+        session: ModelSet,
     ) -> std::result::Result<Inner, String> {
         let genc: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(dir.join("generation_config.json")).map_err(err)?,
@@ -154,7 +147,7 @@ impl Inner {
     }
 
     fn encode(&self, pcm: &[f32]) -> std::result::Result<Tensor, String> {
-        encode_with(self.session.as_ref(), &self.logmel, pcm)
+        encode_with(&self.session, &self.logmel, pcm)
     }
 
     /// One decoder call. `past` holds the key/value tensors of the calls so
@@ -173,11 +166,11 @@ impl Inner {
         let cache_branch = bool_t(!first)?;
         let empty = f32t(&[1, HEADS, 0, HEAD_DIM], Vec::new())?;
         let mut names: Vec<(String, &Tensor)> = vec![
-            ("decoder/input_ids".to_string(), &ids_t),
-            ("decoder/encoder_hidden_states".to_string(), hidden),
-            ("decoder/use_cache_branch".to_string(), &cache_branch),
+            ("input_ids".to_string(), &ids_t),
+            ("encoder_hidden_states".to_string(), hidden),
+            ("use_cache_branch".to_string(), &cache_branch),
         ];
-        let mut wanted = vec!["decoder/logits".to_string()];
+        let mut wanted = vec!["logits".to_string()];
         for l in 0..LAYERS {
             for (n, kind, _) in kv_names(l) {
                 let t: &Tensor = if first {
@@ -187,27 +180,27 @@ impl Inner {
                 } else {
                     enc_kv.get(&n).ok_or("missing encoder cache")?
                 };
-                names.push((format!("decoder/past_key_values.{n}"), t));
+                names.push((format!("past_key_values.{n}"), t));
                 if kind == "decoder" || first {
-                    wanted.push(format!("decoder/present.{n}"));
+                    wanted.push(format!("present.{n}"));
                 }
             }
         }
         let inputs: Vec<(&str, &Tensor)> = names.iter().map(|(n, t)| (n.as_str(), *t)).collect();
         let wanted_refs: Vec<&str> = wanted.iter().map(String::as_str).collect();
-        let mut out = self.session.run(&inputs, &wanted_refs)?;
+        let mut out = self.session.run("decoder", &inputs, &wanted_refs)?;
         let logits = {
-            let t = crate::tensors::get(&out, "decoder/logits")?;
+            let t = crate::tensors::get(&out, "logits")?;
             let vocab = *t.shape.last().ok_or("logits have no shape")?;
             let n = t.shape.get(1).copied().unwrap_or(1);
-            get_f32(&out, "decoder/logits")?[(n - 1) * vocab..n * vocab].to_vec()
+            get_f32(&out, "logits")?[(n - 1) * vocab..n * vocab].to_vec()
         };
         for l in 0..LAYERS {
             for (n, kind, _) in kv_names(l) {
                 if kind == "decoder" {
-                    past.insert(n.clone(), take(&mut out, &format!("decoder/present.{n}"))?);
+                    past.insert(n.clone(), take(&mut out, &format!("present.{n}"))?);
                 } else if first {
-                    enc_kv.insert(n.clone(), take(&mut out, &format!("decoder/present.{n}"))?);
+                    enc_kv.insert(n.clone(), take(&mut out, &format!("present.{n}"))?);
                 }
             }
         }
@@ -330,16 +323,15 @@ impl Whisper {
         let dir = PACK.locate(cache)?;
         let languages: Vec<String> = languages.iter().map(|s| s.to_string()).collect();
         let onnx = cnnx::Cnnx::new();
-        let parts = Parts {
-            inner: &onnx,
-            files: PARTS,
-        };
+        let enc = dir.join("encoder.onnx");
+        let dec = dir.join("decoder.onnx");
+        let files: [(&str, &Path); 2] = [("encoder", &enc), ("decoder", &dec)];
         let open = OpenOptions {
             threads: opts.threads,
             profile: None,
         };
         let logmel = LogMel::new();
-        let verify = |s: &dyn Session| -> std::result::Result<String, String> {
+        let verify = |s: &ModelSet, _a: chws::Accelerator| -> std::result::Result<String, String> {
             let t: Vec<f32> = (0..16000).map(|i| 0.1 * (i as f32 * 0.07).sin()).collect();
             let h = encode_with(s, &logmel, &t)?;
             if h.as_f32().is_none_or(|v| v.iter().any(|x| !x.is_finite())) {
@@ -347,12 +339,13 @@ impl Whisper {
             }
             Ok("encoder finite".into())
         };
-        let (session, selection) = select::select(
-            crate::effective(opts.device),
+        let (session, selection) = select_set(
+            opts.device,
             Platform::current(),
-            &parts,
-            &dir.join("encoder.onnx"),
+            &onnx,
+            &files,
             &open,
+            &crate::select_options(),
             &verify,
         )
         .map_err(|s| Error::Device(s.why()))?;
