@@ -26,5 +26,7 @@ static-runtime = ["ort/download-binaries", "ort/tls-rustls", "ort/copy-dylibs"]
 cstt.workspace = true
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std"] }
 serde_json.workspace = true
+rustfft = "6"
 sha2 = "0.10"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }

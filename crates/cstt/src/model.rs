@@ -40,6 +40,24 @@ impl Transcript {
         self.tokens.iter().map(|t| t.logprob).sum::<f32>() / self.tokens.len() as f32
     }
 
+    /// Mean log probability over the tokens that carry letters or digits;
+    /// punctuation and spacing tokens (where a model is often unsure whether
+    /// to write a full stop) are left out. Falls back to
+    /// [`mean_logprob`](Transcript::mean_logprob).
+    pub fn content_logprob(&self) -> f32 {
+        let c: Vec<f32> = self
+            .tokens
+            .iter()
+            .filter(|t| t.text.chars().any(char::is_alphanumeric))
+            .map(|t| t.logprob)
+            .collect();
+        if c.is_empty() {
+            self.mean_logprob()
+        } else {
+            c.iter().sum::<f32>() / c.len() as f32
+        }
+    }
+
     /// Lowest token log probability; 0 when there are no tokens.
     pub fn min_logprob(&self) -> f32 {
         self.tokens

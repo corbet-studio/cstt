@@ -48,7 +48,7 @@ pub struct MatchOptions {
 impl Default for MatchOptions {
     fn default() -> Self {
         MatchOptions {
-            min_similarity: 0.8,
+            min_similarity: 0.85,
             extra_words: 0,
         }
     }
@@ -65,7 +65,7 @@ pub struct CommandMatch {
     /// How closely the words heard equal the phrase, 0 to 1.
     pub similarity: f32,
     /// Similarity weighted by the model's own certainty (the exponential of
-    /// the mean token log probability); the number to threshold on.
+    /// the mean log probability of the word tokens); the number to threshold on.
     pub confidence: f32,
     /// What the recogniser wrote.
     pub heard: String,
@@ -131,7 +131,7 @@ impl CommandSet {
         let certainty = if t.tokens.is_empty() {
             1.0
         } else {
-            t.mean_logprob().exp().clamp(0.0, 1.0)
+            t.content_logprob().exp().clamp(0.0, 1.0)
         };
         let mut best: Option<CommandMatch> = None;
         for (name, p) in self.phrases() {
@@ -256,10 +256,11 @@ mod tests {
 
     #[test]
     fn confidence_follows_the_model() {
-        let mut t = heard("next slide", "en");
+        let mut t = heard("next slide.", "en");
         t.tokens = vec![
             crate::Token { text: "next".into(), logprob: -0.1 },
             crate::Token { text: " slide".into(), logprob: -2.3 },
+            crate::Token { text: ".".into(), logprob: -5.0 },
         ];
         let m = set().best_match(&t, Default::default()).unwrap();
         assert!(m.confidence < 0.5 && m.confidence > 0.2, "{}", m.confidence);
