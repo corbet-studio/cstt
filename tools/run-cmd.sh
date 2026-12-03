@@ -6,8 +6,8 @@ set -e
 cd "$(dirname "$0")/.."
 B=./target/release/cstt-eval
 mkdir -p out/results
-for pipe in moonshine whisper; do
-  for set in speech-commands mswc-de phrases-en stream-en stream-de; do
+for pipe in moonshine-text moonshine-scored moonshine whisper; do
+  for set in synthetic speech-commands mswc-de phrases-en stream-en stream-de; do
     for cond in clean 15 5; do
       snr=""; [ "$cond" != clean ] && snr="--snr $cond"
       f=out/results/cmd-$set-$pipe-$cond.json

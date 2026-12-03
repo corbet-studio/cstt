@@ -47,7 +47,11 @@ millisecond; a GPU round trip would cost more).
 
 ## Verified here
 
-See MEASUREMENTS.md, section "Accelerators", for what ran on this machine.
+See MEASUREMENTS.md, section "Accelerators", for what ran on this machine:
+the RX 6800 through WebGPU, where Moonshine fails to open (and `auto` fell back
+to the CPU) and Whisper Tiny runs three times slower than on 4 CPU threads. For
+that reason `cstt_local::AUTO_USES_ACCELERATORS` is `false`: `auto` is the CPU
+for these models, and `gpu`/`npu`/a named accelerator are honoured.
 Paths that never ran on real hardware in this work: CUDA, OpenVINO (NPU and
 GPU), DirectML, Core ML, QNN, MIGraphX. They are compiled by features and
 selected by the same table as in cmbd, where the same caveat applies.

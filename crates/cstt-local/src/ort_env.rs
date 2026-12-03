@@ -7,6 +7,8 @@
 //! the one of `cmbd-local`).
 
 use crate::device::Accelerator;
+#[allow(unused_imports)] // needed by the provider features
+use ort::ep::ExecutionProvider;
 use ort::ep::ExecutionProviderDispatch;
 use ort::session::{Session, builder::GraphOptimizationLevel};
 use std::path::Path;

@@ -41,7 +41,11 @@ for chunk in audio_chunks {                            // any rate, any chunk si
 
 The application passes PCM chunks; the library finds the utterances itself
 (voice activity detection), recognises them, and reports the command with a
-confidence, or the text of an ordinary utterance as `Event::Utterance`. Both
+confidence, or the text of an ordinary utterance as `Event::Utterance`. A command
+is decided two ways, both on by default (`ListenerOptions::command_mode`): by
+the **text** (what was heard, compared with the phrases) and by **scoring** (the
+model is asked how likely the utterance is each phrase; Moonshine can, Whisper
+cannot); the more confident one wins. Both
 languages are listened to at once and the better match wins. A command fires
 only if (nearly) the whole utterance is one of its phrases, so the same words
 inside ordinary talk do not trigger it; `MatchOptions::extra_words` relaxes that.

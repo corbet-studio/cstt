@@ -32,6 +32,10 @@ pub struct FakeModel {
     id: String,
     languages: Vec<String>,
     answer: std::result::Result<String, String>,
+    /// When set, the model can score phrases: this is what it *means*
+    /// (a phrase equal to it gets probability 0.9, others 0.01), whatever
+    /// text it writes.
+    meaning: Option<String>,
     /// Number of samples every session was given, per finished utterance.
     pub heard: Arc<Mutex<Vec<usize>>>,
 }
@@ -42,8 +46,17 @@ impl FakeModel {
             id: format!("fake-{language}"),
             languages: vec![language.to_string()],
             answer: Ok(text.to_string()),
+            meaning: None,
             heard: Default::default(),
         }
+    }
+
+    /// A model that writes `text` but, asked to score phrases, believes the
+    /// utterance was `meaning`.
+    pub fn scoring(text: &str, meaning: &str, language: &str) -> Self {
+        let mut m = FakeModel::saying(text, language);
+        m.meaning = Some(meaning.to_string());
+        m
     }
 
     pub fn failing(language: &str, why: &str) -> Self {
@@ -51,6 +64,7 @@ impl FakeModel {
             id: format!("fake-{language}"),
             languages: vec![language.to_string()],
             answer: Err(why.to_string()),
+            meaning: None,
             heard: Default::default(),
         }
     }
@@ -59,6 +73,7 @@ impl FakeModel {
 struct FakeSession {
     language: String,
     answer: std::result::Result<String, String>,
+    meaning: Option<String>,
     samples: usize,
     heard: Arc<Mutex<Vec<usize>>>,
 }
@@ -68,6 +83,25 @@ impl Session for FakeSession {
         self.samples += pcm.len();
         Ok(())
     }
+    fn finish_scored(
+        self: Box<Self>,
+        phrases: &[String],
+    ) -> Result<(Transcript, Option<Vec<f32>>)> {
+        let probs = self.meaning.as_ref().map(|m| {
+            phrases
+                .iter()
+                .map(|p| {
+                    if crate::text::normalize(p) == crate::text::normalize(m) {
+                        0.9
+                    } else {
+                        0.01
+                    }
+                })
+                .collect()
+        });
+        Ok((self.finish()?, probs))
+    }
+
     fn finish(self: Box<Self>) -> Result<Transcript> {
         self.heard.lock().unwrap().push(self.samples);
         match &self.answer {
@@ -88,6 +122,7 @@ impl SpeechModel for FakeModel {
         Ok(Box::new(FakeSession {
             language: self.languages[0].clone(),
             answer: self.answer.clone(),
+            meaning: self.meaning.clone(),
             samples: 0,
             heard: self.heard.clone(),
         }))

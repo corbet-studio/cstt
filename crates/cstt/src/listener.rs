@@ -31,13 +31,29 @@ impl Stopwatch {
 
 /// Finish every session; in parallel where threads exist, one after the other
 /// where they do not.
-fn finish_all(slots: Vec<Slot>) -> Vec<(usize, Result<Transcript>)> {
+fn finish_one(slot: Slot, asked: Vec<(usize, String)>) -> Result<Heard> {
+    if asked.is_empty() {
+        return Ok(Heard {
+            transcript: slot.session.finish()?,
+            scores: Vec::new(),
+        });
+    }
+    let texts: Vec<String> = asked.iter().map(|(_, t)| t.clone()).collect();
+    let (transcript, probs) = slot.session.finish_scored(&texts)?;
+    let scores = match probs {
+        Some(p) => asked.iter().map(|(i, _)| *i).zip(p).collect(),
+        None => Vec::new(),
+    };
+    Ok(Heard { transcript, scores })
+}
+
+fn finish_all(slots: Vec<(Slot, Vec<(usize, String)>)>) -> Vec<(usize, Result<Heard>)> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         std::thread::scope(|s| {
             let handles: Vec<_> = slots
                 .into_iter()
-                .map(|slot| (slot.model, s.spawn(move || slot.session.finish())))
+                .map(|(slot, asked)| (slot.model, s.spawn(move || finish_one(slot, asked))))
                 .collect();
             handles
                 .into_iter()
@@ -55,13 +71,28 @@ fn finish_all(slots: Vec<Slot>) -> Vec<(usize, Result<Transcript>)> {
     {
         slots
             .into_iter()
-            .map(|slot| (slot.model, slot.session.finish()))
+            .map(|(slot, asked)| (slot.model, finish_one(slot, asked)))
             .collect()
     }
 }
 
+/// How a command is recognised.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CommandMode {
+    /// Transcribe, then compare the text with the phrases.
+    Text,
+    /// Ask each model how likely the utterance is each phrase (for models
+    /// that can score; others fall back to [`CommandMode::Text`]).
+    Scored,
+    /// Either route; the more confident one wins.
+    #[default]
+    Either,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ListenerOptions {
+    /// How an utterance is decided to be a command.
+    pub command_mode: CommandMode,
     pub segmenter: SegmenterOptions,
     pub matching: MatchOptions,
     /// A command is reported only at or above this confidence.
@@ -78,6 +109,7 @@ pub struct ListenerOptions {
 impl Default for ListenerOptions {
     fn default() -> Self {
         ListenerOptions {
+            command_mode: CommandMode::default(),
             segmenter: SegmenterOptions::default(),
             matching: MatchOptions::default(),
             min_confidence: 0.6,
@@ -127,6 +159,14 @@ pub enum Event {
 struct Slot {
     model: usize,
     session: Box<dyn Session>,
+}
+
+/// What one model made of an utterance: its transcript and, when asked and
+/// able, the probability of each of the phrases it was given.
+struct Heard {
+    transcript: Transcript,
+    /// `(index into CommandSet::phrases, probability)`.
+    scores: Vec<(usize, f32)>,
 }
 
 /// Feed it audio; it finds the utterances, recognises them and matches
@@ -299,13 +339,33 @@ impl Listener {
                 events.push(Event::SpeechEnded { speech_ms });
                 let t0 = Stopwatch::start();
                 let slots = std::mem::take(&mut self.slots);
+                let scored = self.opts.command_mode != CommandMode::Text;
+                let slots: Vec<(Slot, Vec<(usize, String)>)> = slots
+                    .into_iter()
+                    .map(|slot| {
+                        let langs = self.models[slot.model].languages();
+                        let asked = if scored {
+                            self.commands
+                                .phrases()
+                                .enumerate()
+                                .filter(|(_, (_, p))| {
+                                    p.language.as_ref().is_none_or(|l| langs.contains(l))
+                                })
+                                .map(|(i, (_, p))| (i, p.text.clone()))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        (slot, asked)
+                    })
+                    .collect();
                 let results = finish_all(slots);
-                let mut candidates = Vec::new();
+                let mut heard = Vec::new();
                 for (m, r) in results {
-                    candidates.push((self.models[m].id().to_string(), r?));
+                    heard.push((self.models[m].id().to_string(), r?));
                 }
                 let processing = t0.elapsed();
-                self.report(candidates, speech_ms, processing, events);
+                self.report(heard, speech_ms, processing, events);
             }
         }
         Ok(())
@@ -339,23 +399,41 @@ impl Listener {
 
     fn report(
         &self,
-        candidates: Vec<(String, Transcript)>,
+        heard: Vec<(String, Heard)>,
         speech_ms: u32,
         processing: Duration,
         events: &mut Vec<Event>,
     ) {
         let mut chosen: Option<usize> = None;
         if !self.commands.is_empty() {
+            let mode = self.opts.command_mode;
             let mut best: Option<(usize, CommandMatch)> = None;
-            for (i, (_, t)) in candidates.iter().enumerate() {
-                if let Some(m) = self.commands.best_match(t, self.opts.matching)
-                    && best
-                        .as_ref()
-                        .is_none_or(|(_, b)| m.confidence > b.confidence)
+            let mut consider = |i: usize, m: CommandMatch| {
+                if best
+                    .as_ref()
+                    .is_none_or(|(_, b)| m.confidence > b.confidence)
                 {
                     best = Some((i, m));
                 }
+            };
+            for (i, (_, h)) in heard.iter().enumerate() {
+                let can_score = !h.scores.is_empty();
+                if (mode != CommandMode::Scored || !can_score)
+                    && let Some(m) = self.commands.best_match(&h.transcript, self.opts.matching)
+                {
+                    consider(i, m);
+                }
+                if mode != CommandMode::Text
+                    && can_score
+                    && let Some(m) = self.commands.best_scored(&h.scores, &h.transcript)
+                {
+                    consider(i, m);
+                }
             }
+            let candidates: Vec<(String, Transcript)> = heard
+                .iter()
+                .map(|(n, h)| (n.clone(), h.transcript.clone()))
+                .collect();
             if let Some((i, m)) = best
                 && m.confidence >= self.opts.min_confidence
             {
@@ -368,6 +446,8 @@ impl Listener {
                 }));
             }
         }
+        let candidates: Vec<(String, Transcript)> =
+            heard.into_iter().map(|(n, h)| (n, h.transcript)).collect();
         let pick = chosen.unwrap_or_else(|| {
             candidates
                 .iter()
@@ -565,6 +645,66 @@ mod tests {
         ev.extend(l.flush().unwrap());
         assert!(ev.iter().any(|e| matches!(e, Event::Command(_))));
         assert!(!l.in_speech());
+    }
+
+    #[test]
+    fn a_scored_phrase_is_a_command_even_when_the_text_is_off() {
+        let m = || FakeModel::scoring("Nix slight", "next slide", "en");
+        let mut l = listener(vec![Box::new(m())]);
+        let ev = run(&mut l, &scene(), 16_000);
+        let c = ev.iter().find_map(|e| match e {
+            Event::Command(c) => Some(c),
+            _ => None,
+        });
+        let c = c.expect("scored command");
+        assert_eq!(c.command.source, crate::MatchSource::Scored);
+        assert_eq!(c.command.name, "next");
+        // Text only: not heard.
+        let opts = ListenerOptions {
+            command_mode: CommandMode::Text,
+            ..Default::default()
+        };
+        let mut l =
+            Listener::new(Box::new(FakeVad), vec![Box::new(m())], opts).with_commands(commands());
+        assert!(
+            !run(&mut l, &scene(), 16_000)
+                .iter()
+                .any(|e| matches!(e, Event::Command(_)))
+        );
+    }
+
+    #[test]
+    fn a_model_that_cannot_score_falls_back_to_the_text() {
+        let opts = ListenerOptions {
+            command_mode: CommandMode::Scored,
+            ..Default::default()
+        };
+        let mut l = Listener::new(
+            Box::new(FakeVad),
+            vec![Box::new(FakeModel::saying("next slide", "en"))],
+            opts,
+        )
+        .with_commands(commands());
+        assert!(
+            run(&mut l, &scene(), 16_000)
+                .iter()
+                .any(|e| matches!(e, Event::Command(_)))
+        );
+    }
+
+    #[test]
+    fn scoring_asks_only_for_the_models_languages() {
+        // The German phrase is not scored by the English model.
+        let mut l = listener(vec![
+            Box::new(FakeModel::scoring("whatever", "weiter", "en")),
+            Box::new(FakeModel::scoring("whatever", "weiter", "de")),
+        ]);
+        let ev = run(&mut l, &scene(), 16_000);
+        let c = ev.iter().find_map(|e| match e {
+            Event::Command(c) => Some(c),
+            _ => None,
+        });
+        assert_eq!(c.expect("command").model, "fake-de");
     }
 
     #[test]

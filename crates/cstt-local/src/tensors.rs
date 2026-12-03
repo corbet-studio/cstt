@@ -31,6 +31,13 @@ pub(crate) fn argmax_logprob(logits: &[f32]) -> (usize, f32) {
     (best, -(sum.ln()))
 }
 
+/// Log probability of one token under the softmax of `logits`.
+pub(crate) fn logprob_of(logits: &[f32], token: usize) -> f32 {
+    let m = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let sum: f32 = logits.iter().map(|&v| (v - m).exp()).sum();
+    logits[token] - m - sum.ln()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

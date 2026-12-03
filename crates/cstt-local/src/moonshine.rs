@@ -204,9 +204,77 @@ impl Config {
 /// The vocabulary: one byte string per token id (`tokenizer.bin`).
 struct Vocab {
     tokens: Vec<Vec<u8>>,
+    /// Spelling to the lowest id that has it (the merge rank), not counting
+    /// the block of single-byte fallback entries at the start.
+    ids: std::collections::HashMap<Vec<u8>, usize>,
+    /// The fallback entries: one byte to its id (English vocabulary).
+    raw_bytes: std::collections::HashMap<u8, usize>,
 }
 
 impl Vocab {
+    fn new(tokens: Vec<Vec<u8>>) -> Vocab {
+        let mut ids = std::collections::HashMap::new();
+        let mut raw_bytes = std::collections::HashMap::new();
+        for (i, t) in tokens.iter().enumerate() {
+            if i < 3 + 256 && t.len() == 1 {
+                raw_bytes.insert(t[0], i);
+            } else {
+                ids.entry(t.clone()).or_insert(i);
+            }
+        }
+        Vocab {
+            tokens,
+            ids,
+            raw_bytes,
+        }
+    }
+
+    /// The id of one byte as the vocabulary spells it: a raw one-byte entry
+    /// (English) or `<0xNN>` (German).
+    fn byte_id(&self, b: u8) -> Option<usize> {
+        self.raw_bytes
+            .get(&b)
+            .or_else(|| self.ids.get(format!("<0x{b:02X}>").as_bytes()))
+            .copied()
+    }
+
+    /// Byte-pair encoding with a token's id as its merge rank: one piece per
+    /// character, then repeatedly join the adjacent pair whose joined
+    /// spelling has the lowest id. Spaces are written as the space marker.
+    /// The same rule the Moonshine reference code uses for its streaming
+    /// vocabularies. `None` when a character has no spelling at all.
+    fn encode(&self, text: &str) -> Option<Vec<usize>> {
+        let marked = format!("\u{2581}{}", text.trim().replace(' ', "\u{2581}"));
+        let mut pieces: Vec<Vec<u8>> = marked.chars().map(|c| c.to_string().into_bytes()).collect();
+        loop {
+            let mut best: Option<(usize, usize)> = None; // (id, position)
+            for i in 0..pieces.len().saturating_sub(1) {
+                let mut joined = pieces[i].clone();
+                joined.extend(&pieces[i + 1]);
+                if let Some(&id) = self.ids.get(&joined)
+                    && best.is_none_or(|(b, _)| id < b)
+                {
+                    best = Some((id, i));
+                }
+            }
+            let Some((_, i)) = best else { break };
+            let next = pieces.remove(i + 1);
+            pieces[i].extend(next);
+        }
+        let mut out = Vec::new();
+        for p in pieces {
+            match self.ids.get(&p) {
+                Some(&id) => out.push(id),
+                None => {
+                    for b in p {
+                        out.push(self.byte_id(b)?);
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
     fn parse(d: &[u8]) -> std::result::Result<Vocab, String> {
         let mut off = 0usize;
         let mut count = usize::MAX;
@@ -229,7 +297,7 @@ impl Vocab {
             tokens.push(piece.to_vec());
             off += len;
         }
-        Ok(Vocab { tokens })
+        Ok(Vocab::new(tokens))
     }
 
     /// The bytes a token stands for: `<0xNN>` is the byte NN, other
@@ -411,6 +479,86 @@ impl Inner {
     }
 }
 
+/// Final punctuation a transcript may end in; the probability of the end of
+/// the text includes it.
+const END_PUNCTUATION: [&str; 3] = [".", "!", "?"];
+
+impl Inner {
+    /// Probability that the audio reads exactly as `phrase`, case and final
+    /// punctuation not counting: the product of the decoder's probabilities
+    /// of the phrase's tokens, times the probability that the text ends there
+    /// (end of text, or a full stop, exclamation or question mark that ends
+    /// it), summed over the two spellings "as given" and "first letter
+    /// capitalised". Tokens come from [`Vocab::encode`].
+    fn phrase_probability(
+        &self,
+        k_cross: &[f32],
+        v_cross: &[f32],
+        mem_len: usize,
+        phrase: &str,
+    ) -> std::result::Result<f32, String> {
+        let mut spellings = vec![phrase.trim().to_string()];
+        let mut cap = phrase.trim().chars();
+        if let Some(f) = cap.next() {
+            let up: String = f.to_uppercase().chain(cap).collect();
+            if up != spellings[0] {
+                spellings.push(up);
+            }
+        }
+        let mut total = 0.0f32;
+        for sp in spellings {
+            let Some(ids) = self.vocab.encode(&sp) else {
+                continue;
+            };
+            let mut input = vec![self.cfg.bos_id];
+            input.extend(ids.iter().map(|&i| i as i64));
+            let logits = self.decode_forced(k_cross, v_cross, mem_len, &input)?;
+            let v = self.cfg.vocab_size;
+            let mut lp = 0.0f32;
+            for (pos, &tok) in ids.iter().enumerate() {
+                lp += crate::tensors::logprob_of(&logits[pos * v..(pos + 1) * v], tok);
+            }
+            let last = &logits[ids.len() * v..(ids.len() + 1) * v];
+            let m = last.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let z: f32 = last.iter().map(|&x| (x - m).exp()).sum();
+            let mut end = (last[self.cfg.eos_id as usize] - m).exp() / z;
+            for p in END_PUNCTUATION {
+                if let Some(pid) = self.vocab.ids.get(p.as_bytes()) {
+                    end += (last[*pid] - m).exp() / z;
+                }
+            }
+            total += lp.exp() * end.min(1.0);
+        }
+        Ok(total.min(1.0))
+    }
+
+    /// One decoder call with the tokens given (teacher forcing, empty cache):
+    /// the logits of every position, `tokens.len() * vocab_size` numbers.
+    fn decode_forced(
+        &self,
+        k_cross: &[f32],
+        v_cross: &[f32],
+        mem_len: usize,
+        tokens: &[i64],
+    ) -> std::result::Result<Vec<f32>, String> {
+        let c = &self.cfg;
+        let mut s = lock(&self.decoder)?;
+        let cache_shape = [c.depth, 1, c.nheads, 0, c.head_dim];
+        let cross_shape = [c.depth, 1, c.nheads, mem_len, c.head_dim];
+        let out = s
+            .run(ort::inputs![
+                "token" => i64t(&[1, tokens.len()], tokens.to_vec())?,
+                "k_self" => f32t(&cache_shape, Vec::new())?,
+                "v_self" => f32t(&cache_shape, Vec::new())?,
+                "out_k_cross" => f32t(&cross_shape, k_cross.to_vec())?,
+                "out_v_cross" => f32t(&cross_shape, v_cross.to_vec())?,
+            ])
+            .map_err(err)?;
+        let (_, d) = out["logits"].try_extract_tensor::<f32>().map_err(err)?;
+        Ok(d.to_vec())
+    }
+}
+
 /// One language of Moonshine Tiny Streaming, loaded.
 pub struct Moonshine {
     id: String,
@@ -458,8 +606,13 @@ impl Moonshine {
             platform: Platform::current(),
         };
         let verify = |m: &Inner| crate::canary::moonshine(m).map_err(|e| e.to_string());
-        let (inner, selection) = select::select(opts.device, backend.platform, &backend, &verify)
-            .map_err(|s| Error::Device(s.why()))?;
+        let (inner, selection) = select::select(
+            crate::effective(opts.device),
+            backend.platform,
+            &backend,
+            &verify,
+        )
+        .map_err(|s| Error::Device(s.why()))?;
         Ok(Moonshine {
             id: format!("moonshine-tiny-streaming-{language}"),
             languages: vec![language.to_string()],
@@ -556,8 +709,23 @@ impl MoonshineSession {
     }
 
     fn run(&mut self) -> std::result::Result<Transcript, String> {
+        self.run_scored(&[]).map(|r| r.0)
+    }
+
+    fn run_scored(
+        &mut self,
+        phrases: &[String],
+    ) -> std::result::Result<(Transcript, Vec<f32>), String> {
         let (k, v, m) = self.inner.encode(&self.features)?;
         let toks = self.inner.decode(&k, &v, m)?;
+        let mut probs = Vec::new();
+        if m > 0 {
+            for p in phrases {
+                probs.push(self.inner.phrase_probability(&k, &v, m, p)?);
+            }
+        } else {
+            probs = vec![0.0; phrases.len()];
+        }
         let vocab = &self.inner.vocab;
         let ids: Vec<usize> = toks.iter().map(|t| t.0).collect();
         let tokens = toks
@@ -567,11 +735,14 @@ impl MoonshineSession {
                 logprob: lp,
             })
             .collect();
-        Ok(Transcript {
-            text: vocab.text(&ids),
-            language: Some(self.language.clone()),
-            tokens,
-        })
+        Ok((
+            Transcript {
+                text: vocab.text(&ids),
+                language: Some(self.language.clone()),
+                tokens,
+            },
+            probs,
+        ))
     }
 }
 
@@ -598,6 +769,16 @@ impl CsttSession for MoonshineSession {
         let rest = std::mem::take(&mut self.pending);
         self.frontend(&rest).map_err(Error::Model)?;
         self.run().map_err(Error::Model)
+    }
+
+    fn finish_scored(
+        mut self: Box<Self>,
+        phrases: &[String],
+    ) -> Result<(Transcript, Option<Vec<f32>>)> {
+        let rest = std::mem::take(&mut self.pending);
+        self.frontend(&rest).map_err(Error::Model)?;
+        let (t, p) = self.run_scored(phrases).map_err(Error::Model)?;
+        Ok((t, Some(p)))
     }
 }
 
@@ -710,7 +891,7 @@ mod tests {
         tokens.push(b"<0xBC>".to_vec());
         tokens.push("\u{2581}Hall".as_bytes().to_vec());
         tokens.push(b"o".to_vec());
-        let v = Vocab { tokens };
+        let v = Vocab::new(tokens);
         assert_eq!(v.text(&[5, 6]), "Hallo");
         assert_eq!(v.text(&[3, 4]), "ü");
         assert_eq!(v.text(&[1, 5, 2]), "Hall", "control tokens say nothing");
@@ -751,5 +932,25 @@ mod tests {
                 assert!(crate::canary::cosine(&got, w) > 0.9999);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tokenizer_tests {
+    use super::*;
+
+    fn en_vocab() -> Option<Vocab> {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/moonshine-tiny-streaming-en-26_11_07/tokenizer.bin");
+        Vocab::parse(&std::fs::read(p).ok()?).ok()
+    }
+
+    #[test]
+    fn real_vocabulary_spells_words_as_the_decoder_does() {
+        let Some(v) = en_vocab() else { return };
+        assert_eq!(v.encode("Up"), Some(vec![5020]));
+        assert_eq!(v.encode("Stop"), Some(vec![22303]));
+        assert_eq!(v.encode("stop"), Some(vec![5040]));
+        assert_eq!(v.text(&v.encode("Next slide").unwrap()), "Next slide");
     }
 }

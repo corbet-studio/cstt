@@ -389,8 +389,13 @@ impl Whisper {
             }
             Ok("encoder finite".into())
         };
-        let (inner, selection) = select::select(opts.device, backend.platform, &backend, &verify)
-            .map_err(|s| Error::Device(s.why()))?;
+        let (inner, selection) = select::select(
+            crate::effective(opts.device),
+            backend.platform,
+            &backend,
+            &verify,
+        )
+        .map_err(|s| Error::Device(s.why()))?;
         Ok(Whisper {
             languages,
             inner: Arc::new(inner),

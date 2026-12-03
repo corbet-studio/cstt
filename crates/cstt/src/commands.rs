@@ -54,9 +54,19 @@ impl Default for MatchOptions {
     }
 }
 
+/// Which route found a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchSource {
+    /// The transcript was compared with the phrase.
+    Text,
+    /// The model scored the phrase as a whole utterance.
+    Scored,
+}
+
 /// A command heard.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CommandMatch {
+    pub source: MatchSource,
     /// The command's name, as declared.
     pub name: String,
     /// The declared phrase that matched.
@@ -145,6 +155,7 @@ impl CommandSet {
                 continue;
             }
             let m = CommandMatch {
+                source: MatchSource::Text,
                 name: name.to_string(),
                 phrase: p.text.clone(),
                 language: p.language.clone(),
@@ -157,6 +168,31 @@ impl CommandSet {
             }
         }
         best
+    }
+}
+
+impl CommandSet {
+    /// The best command given model-scored phrase probabilities: `scores`
+    /// pairs an index into [`phrases`](CommandSet::phrases) with the
+    /// probability the utterance reads as that phrase. Phrases of one command
+    /// are alternatives, so the best phrase counts, not their sum.
+    pub fn best_scored(&self, scores: &[(usize, f32)], heard: &Transcript) -> Option<CommandMatch> {
+        let all: Vec<(&str, &Phrase)> = self.phrases().collect();
+        let (idx, p) = scores
+            .iter()
+            .copied()
+            .filter(|(i, _)| *i < all.len())
+            .max_by(|a, b| a.1.total_cmp(&b.1))?;
+        let (name, ph) = all[idx];
+        Some(CommandMatch {
+            source: MatchSource::Scored,
+            name: name.to_string(),
+            phrase: ph.text.clone(),
+            language: ph.language.clone(),
+            similarity: p.clamp(0.0, 1.0),
+            confidence: p.clamp(0.0, 1.0),
+            heard: heard.text.clone(),
+        })
     }
 }
 
@@ -292,6 +328,20 @@ mod tests {
         ];
         let m = set().best_match(&t, Default::default()).unwrap();
         assert!(m.confidence < 0.5 && m.confidence > 0.2, "{}", m.confidence);
+    }
+
+    #[test]
+    fn scored_matches_take_the_best_phrase() {
+        let set = set();
+        let t = heard("?", "en");
+        let m = set
+            .best_scored(&[(0, 0.2), (1, 0.7), (4, 0.4)], &t)
+            .unwrap();
+        assert_eq!((m.name.as_str(), m.phrase.as_str()), ("next", "next"));
+        assert_eq!(m.source, MatchSource::Scored);
+        assert!((m.confidence - 0.7).abs() < 1e-6);
+        assert!(set.best_scored(&[], &t).is_none());
+        assert!(set.best_scored(&[(99, 0.9)], &t).is_none());
     }
 
     #[test]

@@ -210,7 +210,7 @@ fn stream_cell(set: &str, pipe: &str, cond: &str) -> String {
     match read(&format!("out/results/cmd-{set}-{pipe}-{cond}.json")) {
         Some(v) => {
             let it = &v["items"][0];
-            let fires = it["all_fires"].as_array().map_or(0, |a| a.len());
+            let fires = fires_at(it, 0.6);
             format!(
                 "{} in {:.1}&nbsp;min",
                 fires,
@@ -219,6 +219,15 @@ fn stream_cell(set: &str, pipe: &str, cond: &str) -> String {
         }
         None => "&ndash;".into(),
     }
+}
+
+/// Commands that fired at or above `thr` confidence in one item.
+fn fires_at(it: &Value, thr: f64) -> usize {
+    it["all_fires"].as_array().map_or(0, |a| {
+        a.iter()
+            .filter(|f| f["confidence"].as_f64().unwrap_or(0.0) >= thr)
+            .count()
+    })
 }
 
 fn latency(pipe: &str) -> String {
@@ -366,7 +375,7 @@ fn page_html(rows: &str, _en: &cstt_local::Moonshine, _de: &cstt_local::Moonshin
     write!(h, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>cstt: listen</title><style>{CSS}</style></head><body>").unwrap();
     h.push_str("<h1>cstt: speech to text, the candidates side by side</h1>");
     h.push_str("<p>Two small models fit the 64&nbsp;MiB bar and cover English and German: <b>Moonshine Tiny Streaming</b> (one model per language, streams while the person talks) and <b>Whisper Tiny</b> (one model for both, waits for the end). Below: what they are, how many mistakes they make, and twelve clips to hear and read for yourself. Everything on this page was measured on the build machine on 4 CPU threads (a shared machine; times are indicative).</p>");
-    h.push_str("<div class=\"note\"><b>How to read the numbers.</b> Real, recorded human speech from public test sets (no recording of you exists, and no synthetic speech was used: the sibling speech synthesiser had no working voice in time, so every result here is on real speech, which is the harder case). Word error rate: wrong, missing and extra words divided by the words spoken; case and punctuation do not count, but a number written as &ldquo;100%&rdquo; against &ldquo;one hundred percent&rdquo; does, for both models alike. Noise is DEMAND kitchen and cafeteria recordings mixed in at 15&nbsp;dB and 5&nbsp;dB speech-to-noise ratio (5&nbsp;dB is a loud room).</div>");
+    h.push_str("<div class=\"note\"><b>How to read the numbers.</b> Real, recorded human speech from public test sets (no recording of you exists), except the row marked <b>synthetic</b>, where the phrases of the slide commands in both languages were spoken by the voices of the sibling library <code>ctts</code>; synthetic speech is clean and regular and therefore easier, so read those numbers as a ceiling. Word error rate: wrong, missing and extra words divided by the words spoken; case and punctuation do not count, but a number written as &ldquo;100%&rdquo; against &ldquo;one hundred percent&rdquo; does, for both models alike. Noise is DEMAND kitchen and cafeteria recordings mixed in at 15&nbsp;dB and 5&nbsp;dB speech-to-noise ratio (5&nbsp;dB is a loud room).</div>");
     h.push_str("<h2>The candidates</h2><table><tr><th></th><th>Moonshine Tiny Streaming</th><th>Whisper Tiny</th></tr>");
     let _ = write!(
         h,
@@ -426,6 +435,10 @@ fn page_html(rows: &str, _en: &cstt_local::Moonshine, _de: &cstt_local::Moonshin
     h.push_str("<tr><th>Test</th><th>Moonshine clean</th><th>Moonshine 15&nbsp;dB</th><th>Moonshine 5&nbsp;dB</th><th>Whisper clean</th><th>Whisper 15&nbsp;dB</th><th>Whisper 5&nbsp;dB</th></tr>");
     for (label, set) in [
         (
+            "<b>Synthetic</b> speech: 26 slide commands in English and German, two voices each, plus phrases that are not commands (&ldquo;louder&rdquo;, &ldquo;go to slide five&rdquo;, &ldquo;yes&rdquo;) as negatives (ctts voices)",
+            "synthetic",
+        ),
+        (
             "English words: stop go up down left right yes no; negatives: other words and silence (Speech Commands)",
             "speech-commands",
         ),
@@ -443,6 +456,19 @@ fn page_html(rows: &str, _en: &cstt_local::Moonshine, _de: &cstt_local::Moonshin
             for cond in ["clean", "15", "5"] {
                 let _ = write!(h, "<td>{}</td>", cmd_cell(set, pipe, cond, 0.6));
             }
+        }
+        h.push_str("</tr>");
+    }
+    h.push_str("</table>");
+    h.push_str("<p>Two ways of deciding that an utterance is a command, both available in the library: <b>text</b> (write down what was said, compare with the phrases) and <b>scored</b> (ask the model how likely the utterance is each phrase). The tables use Moonshine with both routes allowed (the more confident wins). Moonshine alone, clean audio, confidence 0.6:</p><table><tr><th>Test</th><th>Text route</th><th>Scored route</th><th>Both</th></tr>");
+    for (label, set) in [
+        ("English words", "speech-commands"),
+        ("German words", "mswc-de"),
+        ("English phrases (spliced)", "phrases-en"),
+    ] {
+        let _ = write!(h, "<tr><th>{label}</th>");
+        for pipe in ["moonshine-text", "moonshine-scored", "moonshine"] {
+            let _ = write!(h, "<td>{}</td>", cmd_cell(set, pipe, "clean", 0.6));
         }
         h.push_str("</tr>");
     }
@@ -470,7 +496,7 @@ fn page_html(rows: &str, _en: &cstt_local::Moonshine, _de: &cstt_local::Moonshin
                     let it = &v["items"][n];
                     format!(
                         "{} in {:.0}&nbsp;min",
-                        it["all_fires"].as_array().map_or(0, |a| a.len()),
+                        fires_at(it, 0.6),
                         it["audio_s"].as_f64().unwrap_or(0.0) / 60.0
                     )
                 },

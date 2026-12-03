@@ -60,3 +60,22 @@ impl Options {
         self
     }
 }
+
+/// Whether `auto` should look for a GPU or NPU for these models. Measured on
+/// the build machine (docs/MEASUREMENTS.md, "Accelerators"): Whisper Tiny on
+/// the RX 6800 through WebGPU is about three times slower than 4 CPU threads,
+/// Moonshine Tiny Streaming does not open on WebGPU at all, and a phrase is a
+/// second of audio, so the transfers cost more than the arithmetic saves.
+/// `auto` therefore means the CPU for these models; `gpu`, `npu` and a named
+/// accelerator are still honoured (and still checked by the canary). Flip this
+/// when a larger model or a better provider changes the measurement.
+pub const AUTO_USES_ACCELERATORS: bool = false;
+
+/// The request actually planned: `auto` becomes the CPU unless
+/// [`AUTO_USES_ACCELERATORS`].
+pub(crate) fn effective(request: DeviceRequest) -> DeviceRequest {
+    match request {
+        DeviceRequest::Auto if !AUTO_USES_ACCELERATORS => DeviceRequest::Only(Accelerator::Cpu),
+        r => r,
+    }
+}

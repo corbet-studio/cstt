@@ -78,6 +78,20 @@ pub trait Session: Send {
     }
     /// End of utterance: the final transcript. The session is spent.
     fn finish(self: Box<Self>) -> Result<Transcript>;
+
+    /// End of utterance, with phrases to score: besides the transcript, the
+    /// probability, in `[0, 1]`, that the utterance reads exactly as each
+    /// phrase (case and final punctuation not counting). This is the
+    /// small-vocabulary route for commands: it asks the model "is it one of
+    /// these?" instead of "what is it?", and it is steadier on short words.
+    /// `None` when the model cannot score.
+    fn finish_scored(
+        self: Box<Self>,
+        phrases: &[String],
+    ) -> Result<(Transcript, Option<Vec<f32>>)> {
+        let _ = phrases;
+        Ok((self.finish()?, None))
+    }
 }
 
 /// A loaded speech recogniser.

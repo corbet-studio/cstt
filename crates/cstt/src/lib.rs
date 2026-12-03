@@ -36,8 +36,8 @@ pub mod text;
 pub mod vad;
 
 pub use audio::{Resampler, SAMPLE_RATE};
-pub use commands::{Command, CommandMatch, CommandSet, MatchOptions};
-pub use listener::{Event, Listener, ListenerOptions};
+pub use commands::{Command, CommandMatch, CommandSet, MatchOptions, MatchSource};
+pub use listener::{CommandMode, Event, Listener, ListenerOptions};
 pub use model::{Session, SpeechModel, Token, Transcript};
 pub use vad::{EnergyVad, Segmenter, SegmenterOptions, Vad};
 

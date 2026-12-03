@@ -39,22 +39,23 @@ fn options(args: &[String]) -> Options {
 }
 
 fn open_model(name: &str, opts: &Options) -> Result<Box<dyn SpeechModel>, String> {
+    let e = |e: cstt::Error| e.to_string();
+    let ms = |l: &str| -> Result<Box<dyn SpeechModel>, String> {
+        let m = Moonshine::open(&cache_dir(), l, opts).map_err(e)?;
+        eprintln!("{}", m.selection().why());
+        Ok(Box::new(m))
+    };
+    let wh = |l: &[&str]| -> Result<Box<dyn SpeechModel>, String> {
+        let m = Whisper::open(&cache_dir(), l, opts).map_err(e)?;
+        eprintln!("{}", m.selection().why());
+        Ok(Box::new(m))
+    };
     match name {
-        "moonshine-en" => Ok(Box::new(
-            Moonshine::open(&cache_dir(), "en", opts).map_err(|e| e.to_string())?,
-        )),
-        "moonshine-de" => Ok(Box::new(
-            Moonshine::open(&cache_dir(), "de", opts).map_err(|e| e.to_string())?,
-        )),
-        "whisper-tiny-en" => Ok(Box::new(
-            Whisper::open(&cache_dir(), &["en"], opts).map_err(|e| e.to_string())?,
-        )),
-        "whisper-tiny-de" => Ok(Box::new(
-            Whisper::open(&cache_dir(), &["de"], opts).map_err(|e| e.to_string())?,
-        )),
-        "whisper-tiny" => Ok(Box::new(
-            Whisper::open(&cache_dir(), &["en", "de"], opts).map_err(|e| e.to_string())?,
-        )),
+        "moonshine-en" => ms("en"),
+        "moonshine-de" => ms("de"),
+        "whisper-tiny-en" => wh(&["en"]),
+        "whisper-tiny-de" => wh(&["de"]),
+        "whisper-tiny" => wh(&["en", "de"]),
         other => Err(format!("unknown model {other}")),
     }
 }
@@ -93,6 +94,7 @@ fn main() {
         Some("listen") => listen(&args),
         Some("cmd") => cmd(&args),
         Some("mic") => mic(&args),
+        Some("score") => score(&args),
         Some("page") => page::build(
             &options(&args),
             Path::new(&arg(&args, "--out").unwrap_or_else(|| "out/listen".into())),
@@ -243,6 +245,7 @@ fn cmd(args: &[String]) {
     let snr: Option<f32> = arg(args, "--snr").and_then(|v| v.parse().ok());
     let n: usize = arg(args, "--n").and_then(|v| v.parse().ok()).unwrap_or(100);
     let (items, commands) = match set.as_str() {
+        "synthetic" => cmdeval::synthetic(),
         "phrases-en" => cmdeval::phrases_en(),
         "mswc-de" => (cmdeval::mswc_de(n), cmdeval::german_words_commands()),
         "speech-commands" => (cmdeval::speech_commands(n), cmdeval::words_commands()),
@@ -390,4 +393,37 @@ fn fetch(args: &[String]) {
     );
     models.download().unwrap_or_else(|e| panic!("{e}"));
     eprintln!("done");
+}
+
+/// `score <model> <phrases separated by |> <wav>...`: the transcript and the
+/// probability of each phrase.
+fn score(args: &[String]) {
+    let opts = options(args);
+    let m = open_model(&args[1], &opts).expect("model");
+    let phrases: Vec<String> = args[2].split('|').map(str::to_string).collect();
+    for f in args[3..].iter().filter(|a| a.ends_with(".wav")) {
+        let pcm = load_clip(Path::new(f));
+        let t = Instant::now();
+        let mut s = m.session(None).expect("session");
+        s.accept(&pcm).expect("accept");
+        let (tr, p) = s.finish_scored(&phrases).expect("finish");
+        let probs: Vec<String> = phrases
+            .iter()
+            .zip(p.unwrap_or_default())
+            .map(|(ph, v)| format!("{ph}={v:.3}"))
+            .collect();
+        println!(
+            "{f}\t{:.0} ms\t{:?}\t{}",
+            t.elapsed().as_secs_f64() * 1000.0,
+            tr.text,
+            probs.join(" ")
+        );
+        println!(
+            "   tokens: {:?}",
+            tr.tokens
+                .iter()
+                .map(|t| format!("{:?}:{:.2}", t.text, t.logprob))
+                .collect::<Vec<_>>()
+        );
+    }
 }
