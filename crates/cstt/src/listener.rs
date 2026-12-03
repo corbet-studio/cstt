@@ -8,7 +8,57 @@ use crate::commands::{CommandMatch, CommandSet, MatchOptions};
 use crate::model::{Session, SpeechModel, Transcript};
 use crate::vad::{SegEvent, Segmenter, SegmenterOptions, Vad};
 use crate::{Error, Result, SAMPLE_RATE};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+/// A stopwatch that is a no-op where the platform has no clock (browser
+/// WebAssembly).
+struct Stopwatch(#[cfg(not(target_arch = "wasm32"))] std::time::Instant);
+
+impl Stopwatch {
+    fn start() -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        return Stopwatch(std::time::Instant::now());
+        #[cfg(target_arch = "wasm32")]
+        Stopwatch()
+    }
+    fn elapsed(&self) -> Duration {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.0.elapsed();
+        #[cfg(target_arch = "wasm32")]
+        Duration::ZERO
+    }
+}
+
+/// Finish every session; in parallel where threads exist, one after the other
+/// where they do not.
+fn finish_all(slots: Vec<Slot>) -> Vec<(usize, Result<Transcript>)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = slots
+                .into_iter()
+                .map(|slot| (slot.model, s.spawn(move || slot.session.finish())))
+                .collect();
+            handles
+                .into_iter()
+                .map(|(m, h)| {
+                    (
+                        m,
+                        h.join()
+                            .unwrap_or_else(|_| Err(Error::Model("session panicked".into()))),
+                    )
+                })
+                .collect()
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        slots
+            .into_iter()
+            .map(|slot| (slot.model, slot.session.finish()))
+            .collect()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ListenerOptions {
@@ -65,7 +115,9 @@ pub struct Utterance {
 pub enum Event {
     SpeechStarted,
     Partial(Transcript),
-    SpeechEnded { speech_ms: u32 },
+    SpeechEnded {
+        speech_ms: u32,
+    },
     /// Only when a [`CommandSet`] was given and an utterance matched it.
     Command(CommandEvent),
     /// Every finished utterance, whether or not it was a command.
@@ -206,17 +258,28 @@ impl Listener {
             }
             if m.languages().len() <= 1 {
                 let l = langs.first().map(|s| s.as_str());
-                slots.push(Slot { model: i, session: m.session(l)? });
+                slots.push(Slot {
+                    model: i,
+                    session: m.session(l)?,
+                });
             } else if self.opts.languages.is_some() {
                 for l in langs {
-                    slots.push(Slot { model: i, session: m.session(Some(l))? });
+                    slots.push(Slot {
+                        model: i,
+                        session: m.session(Some(l))?,
+                    });
                 }
             } else {
-                slots.push(Slot { model: i, session: m.session(None)? });
+                slots.push(Slot {
+                    model: i,
+                    session: m.session(None)?,
+                });
             }
         }
         if slots.is_empty() {
-            return Err(Error::Model("no model covers the requested languages".into()));
+            return Err(Error::Model(
+                "no model covers the requested languages".into(),
+            ));
         }
         Ok(slots)
     }
@@ -234,24 +297,9 @@ impl Listener {
             SegEvent::End { speech_samples, .. } => {
                 let speech_ms = (speech_samples * 1000 / SAMPLE_RATE as usize) as u32;
                 events.push(Event::SpeechEnded { speech_ms });
-                let t0 = Instant::now();
+                let t0 = Stopwatch::start();
                 let slots = std::mem::take(&mut self.slots);
-                let results: Vec<(usize, Result<Transcript>)> = std::thread::scope(|s| {
-                    let handles: Vec<_> = slots
-                        .into_iter()
-                        .map(|slot| (slot.model, s.spawn(move || slot.session.finish())))
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|(m, h)| {
-                            (
-                                m,
-                                h.join()
-                                    .unwrap_or_else(|_| Err(Error::Model("session panicked".into()))),
-                            )
-                        })
-                        .collect()
-                });
+                let results = finish_all(slots);
                 let mut candidates = Vec::new();
                 for (m, r) in results {
                     candidates.push((self.models[m].id().to_string(), r?));
@@ -300,22 +348,24 @@ impl Listener {
         if !self.commands.is_empty() {
             let mut best: Option<(usize, CommandMatch)> = None;
             for (i, (_, t)) in candidates.iter().enumerate() {
-                if let Some(m) = self.commands.best_match(t, self.opts.matching) {
-                    if best.as_ref().is_none_or(|(_, b)| m.confidence > b.confidence) {
-                        best = Some((i, m));
-                    }
+                if let Some(m) = self.commands.best_match(t, self.opts.matching)
+                    && best
+                        .as_ref()
+                        .is_none_or(|(_, b)| m.confidence > b.confidence)
+                {
+                    best = Some((i, m));
                 }
             }
-            if let Some((i, m)) = best {
-                if m.confidence >= self.opts.min_confidence {
-                    chosen = Some(i);
-                    events.push(Event::Command(CommandEvent {
-                        command: m,
-                        model: candidates[i].0.clone(),
-                        processing,
-                        speech_ms,
-                    }));
-                }
+            if let Some((i, m)) = best
+                && m.confidence >= self.opts.min_confidence
+            {
+                chosen = Some(i);
+                events.push(Event::Command(CommandEvent {
+                    command: m,
+                    model: candidates[i].0.clone(),
+                    processing,
+                    speech_ms,
+                }));
             }
         }
         let pick = chosen.unwrap_or_else(|| {
@@ -324,9 +374,9 @@ impl Listener {
                 .enumerate()
                 .filter(|(_, (_, t))| !t.text.trim().is_empty())
                 .max_by(|a, b| {
-                    a.1 .1
+                    a.1.1
                         .mean_logprob()
-                        .partial_cmp(&b.1 .1.mean_logprob())
+                        .partial_cmp(&b.1.1.mean_logprob())
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .map_or(0, |(i, _)| i)
@@ -363,7 +413,8 @@ mod tests {
     }
 
     fn listener(models: Vec<Box<dyn SpeechModel>>) -> Listener {
-        Listener::new(Box::new(FakeVad), models, ListenerOptions::default()).with_commands(commands())
+        Listener::new(Box::new(FakeVad), models, ListenerOptions::default())
+            .with_commands(commands())
     }
 
     fn run(l: &mut Listener, audio: &[f32], rate: u32) -> Vec<Event> {
@@ -406,7 +457,11 @@ mod tests {
         let mut l = listener(vec![Box::new(FakeModel::saying("what a lovely day", "en"))]);
         let ev = run(&mut l, &scene(), 16_000);
         assert!(!ev.iter().any(|e| matches!(e, Event::Command(_))));
-        assert!(ev.iter().any(|e| matches!(e, Event::Utterance(u) if u.transcript.text == "what a lovely day")));
+        assert!(
+            ev.iter().any(
+                |e| matches!(e, Event::Utterance(u) if u.transcript.text == "what a lovely day")
+            )
+        );
     }
 
     #[test]
@@ -437,8 +492,10 @@ mod tests {
 
     #[test]
     fn restricting_languages_skips_models() {
-        let mut opts = ListenerOptions::default();
-        opts.languages = Some(vec!["de".into()]);
+        let opts = ListenerOptions {
+            languages: Some(vec!["de".into()]),
+            ..Default::default()
+        };
         let en = FakeModel::saying("next slide", "en");
         let en_heard = en.heard.clone();
         let mut l = Listener::new(
@@ -449,7 +506,10 @@ mod tests {
         .with_commands(commands());
         let ev = run(&mut l, &scene(), 16_000);
         assert!(en_heard.lock().unwrap().is_empty());
-        assert!(ev.iter().any(|e| matches!(e, Event::Command(c) if c.model == "fake-de")));
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, Event::Command(c) if c.model == "fake-de"))
+        );
     }
 
     #[test]
@@ -463,7 +523,10 @@ mod tests {
             }
             let mut l = listener(vec![Box::new(FakeModel::saying("next slide", "en"))]);
             let ev = run(&mut l, &audio, rate);
-            assert!(ev.iter().any(|e| matches!(e, Event::Command(_))), "rate {rate}");
+            assert!(
+                ev.iter().any(|e| matches!(e, Event::Command(_))),
+                "rate {rate}"
+            );
         }
     }
 
@@ -506,8 +569,10 @@ mod tests {
 
     #[test]
     fn low_confidence_is_not_a_command() {
-        let mut opts = ListenerOptions::default();
-        opts.min_confidence = 0.99;
+        let opts = ListenerOptions {
+            min_confidence: 0.99,
+            ..Default::default()
+        };
         let mut l = Listener::new(
             Box::new(FakeVad),
             vec![Box::new(FakeModel::saying("next slides", "en"))],

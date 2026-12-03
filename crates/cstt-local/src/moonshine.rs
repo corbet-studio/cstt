@@ -13,12 +13,12 @@
 //! contract was read off the model files (the layout of
 //! `quantized_26_11_07`) and the reference C++ in the Moonshine repository.
 
+use crate::Options;
 use crate::cache::{FileSpec, Pack};
-use crate::device::{Accelerator, DeviceRequest, Platform};
+use crate::device::{Accelerator, Platform};
 use crate::ort_env::{self, Loader};
 use crate::select::{self, Backend, Presence, Selection};
 use crate::tensors::{argmax_logprob, err, f32t, i64t};
-use crate::Options;
 use cstt::{Error, Result, Session as CsttSession, SpeechModel, Token, Transcript};
 use ort::session::Session;
 use std::path::Path;
@@ -38,25 +38,105 @@ macro_rules! file {
 }
 
 static EN_FILES: [FileSpec; 8] = [
-    file!("tiny-streaming-en", "adapter.ort", "c5f9f7cc98c27a965d8e200816f7e5c07b892712bb30cf07444bbde4ffd38199", 1319616),
-    file!("tiny-streaming-en", "cross_kv.ort", "5f68900da4ea20f40fbe67bbec36399f0d47faedbd7198b29abd9dc5f472ef9f", 1287504),
-    file!("tiny-streaming-en", "decoder_kv.ort", "6564f2c9a19de44195a53e336e07d05108f14babab57105d623bb68b79572d75", 32748720),
-    file!("tiny-streaming-en", "encoder.ort", "1d54417bdab3942b3faf953efaa9119443b95d9805129501541bc4c0580f3bca", 7674856),
-    file!("tiny-streaming-en", "frontend.model.ort", "5662679f0e5758646d8eade3bc4b5d9ebda875feb6e696c0cc5f1a08fea2219e", 23392),
-    file!("tiny-streaming-en", "frontend.weights.ort", "55c91d7efab9f7506d7d753131cba72145ff016be3447319fe414a31e13f25b4", 2093416),
-    file!("tiny-streaming-en", "streaming_config.json", "74fe5ddebd63b17caf59e8a3b18c17547ff7bce1642050edbb1c3962674f8950", 509),
-    file!("tiny-streaming-en", "tokenizer.bin", "6884b35fd6377d4c4d32336a0bc152f36b64d1e45b6503683cdc238250a8472d", 249974),
+    file!(
+        "tiny-streaming-en",
+        "adapter.ort",
+        "c5f9f7cc98c27a965d8e200816f7e5c07b892712bb30cf07444bbde4ffd38199",
+        1319616
+    ),
+    file!(
+        "tiny-streaming-en",
+        "cross_kv.ort",
+        "5f68900da4ea20f40fbe67bbec36399f0d47faedbd7198b29abd9dc5f472ef9f",
+        1287504
+    ),
+    file!(
+        "tiny-streaming-en",
+        "decoder_kv.ort",
+        "6564f2c9a19de44195a53e336e07d05108f14babab57105d623bb68b79572d75",
+        32748720
+    ),
+    file!(
+        "tiny-streaming-en",
+        "encoder.ort",
+        "1d54417bdab3942b3faf953efaa9119443b95d9805129501541bc4c0580f3bca",
+        7674856
+    ),
+    file!(
+        "tiny-streaming-en",
+        "frontend.model.ort",
+        "5662679f0e5758646d8eade3bc4b5d9ebda875feb6e696c0cc5f1a08fea2219e",
+        23392
+    ),
+    file!(
+        "tiny-streaming-en",
+        "frontend.weights.ort",
+        "55c91d7efab9f7506d7d753131cba72145ff016be3447319fe414a31e13f25b4",
+        2093416
+    ),
+    file!(
+        "tiny-streaming-en",
+        "streaming_config.json",
+        "74fe5ddebd63b17caf59e8a3b18c17547ff7bce1642050edbb1c3962674f8950",
+        509
+    ),
+    file!(
+        "tiny-streaming-en",
+        "tokenizer.bin",
+        "6884b35fd6377d4c4d32336a0bc152f36b64d1e45b6503683cdc238250a8472d",
+        249974
+    ),
 ];
 
 static DE_FILES: [FileSpec; 8] = [
-    file!("tiny-streaming-de", "adapter.ort", "23b91142a35cfbc533a7f03ad8387d0b6d32856b465c6fe7a14ede44a254a345", 1318472),
-    file!("tiny-streaming-de", "cross_kv.ort", "25e6d9d4f16569c2ede7e23a381fe7c60cc4b0f141adc88580557d4530634f17", 1288120),
-    file!("tiny-streaming-de", "decoder_kv.ort", "768b1464074fc4fb7327e8b863fc13dcd12cb7bbe8d8e9428fa7292f7fd9ca6e", 19717336),
-    file!("tiny-streaming-de", "encoder.ort", "8e3b10d69f53e37eded238ceee7c8eaecd83e1c3741133cba7497c2413ea3eb9", 7674856),
-    file!("tiny-streaming-de", "frontend.model.ort", "4445bb4c2f41b0dd993999e06dc9367a0dde0d42a2e777116e7d93be102dc43d", 23176),
-    file!("tiny-streaming-de", "frontend.weights.ort", "233fda61d583403bbf13ea71b6ba2335fdf57eac71be85a97dcbb90a6c2f4186", 2093280),
-    file!("tiny-streaming-de", "streaming_config.json", "d31afd7c2dd5ee9ae3fa232312c5b42cb3e4fe1c6e9c53d885f2bea63023790a", 509),
-    file!("tiny-streaming-de", "tokenizer.bin", "5725ad3771a1339802f8cebeda0fa8f7723f5282b1ee726c2544774d7399b9a7", 103319),
+    file!(
+        "tiny-streaming-de",
+        "adapter.ort",
+        "23b91142a35cfbc533a7f03ad8387d0b6d32856b465c6fe7a14ede44a254a345",
+        1318472
+    ),
+    file!(
+        "tiny-streaming-de",
+        "cross_kv.ort",
+        "25e6d9d4f16569c2ede7e23a381fe7c60cc4b0f141adc88580557d4530634f17",
+        1288120
+    ),
+    file!(
+        "tiny-streaming-de",
+        "decoder_kv.ort",
+        "768b1464074fc4fb7327e8b863fc13dcd12cb7bbe8d8e9428fa7292f7fd9ca6e",
+        19717336
+    ),
+    file!(
+        "tiny-streaming-de",
+        "encoder.ort",
+        "8e3b10d69f53e37eded238ceee7c8eaecd83e1c3741133cba7497c2413ea3eb9",
+        7674856
+    ),
+    file!(
+        "tiny-streaming-de",
+        "frontend.model.ort",
+        "4445bb4c2f41b0dd993999e06dc9367a0dde0d42a2e777116e7d93be102dc43d",
+        23176
+    ),
+    file!(
+        "tiny-streaming-de",
+        "frontend.weights.ort",
+        "233fda61d583403bbf13ea71b6ba2335fdf57eac71be85a97dcbb90a6c2f4186",
+        2093280
+    ),
+    file!(
+        "tiny-streaming-de",
+        "streaming_config.json",
+        "d31afd7c2dd5ee9ae3fa232312c5b42cb3e4fe1c6e9c53d885f2bea63023790a",
+        509
+    ),
+    file!(
+        "tiny-streaming-de",
+        "tokenizer.bin",
+        "5725ad3771a1339802f8cebeda0fa8f7723f5282b1ee726c2544774d7399b9a7",
+        103319
+    ),
 ];
 
 /// Moonshine Tiny Streaming, English: 43.3 MiB.
@@ -96,7 +176,6 @@ struct Config {
     eos_id: i64,
     d_model_frontend: usize,
     c1: usize,
-    total_lookahead: usize,
 }
 
 impl Config {
@@ -118,7 +197,6 @@ impl Config {
             eos_id: get("eos_id")?,
             d_model_frontend: get("d_model_frontend")? as usize,
             c1: get("c1")? as usize,
-            total_lookahead: get("total_lookahead")? as usize,
         })
     }
 }
@@ -157,13 +235,16 @@ impl Vocab {
     /// The bytes a token stands for: `<0xNN>` is the byte NN, other
     /// `<...>` entries are control tokens and say nothing.
     fn bytes(&self, id: usize) -> Vec<u8> {
-        let Some(t) = self.tokens.get(id) else { return Vec::new() };
-        if t.len() == 6 && t.starts_with(b"<0x") && t[5] == b'>' {
-            if let Ok(s) = std::str::from_utf8(&t[3..5]) {
-                if let Ok(v) = u8::from_str_radix(s, 16) {
-                    return vec![v];
-                }
-            }
+        let Some(t) = self.tokens.get(id) else {
+            return Vec::new();
+        };
+        if t.len() == 6
+            && t.starts_with(b"<0x")
+            && t[5] == b'>'
+            && let Ok(s) = std::str::from_utf8(&t[3..5])
+            && let Ok(v) = u8::from_str_radix(s, 16)
+        {
+            return vec![v];
         }
         if t.len() > 2 && t[0] == b'<' && t[t.len() - 1] == b'>' {
             return Vec::new();
@@ -198,7 +279,9 @@ fn lock<T>(m: &Mutex<T>) -> std::result::Result<std::sync::MutexGuard<'_, T>, St
 
 impl Inner {
     fn open(dir: &Path, loader: Loader) -> std::result::Result<Inner, String> {
-        let cfg = Config::parse(&std::fs::read_to_string(dir.join("streaming_config.json")).map_err(err)?)?;
+        let cfg = Config::parse(
+            &std::fs::read_to_string(dir.join("streaming_config.json")).map_err(err)?,
+        )?;
         let vocab = Vocab::parse(&std::fs::read(dir.join("tokenizer.bin")).map_err(err)?)?;
         let frontend = loader.load(&dir.join("frontend.model.ort"))?;
         // The frontend's weights ship as a second model whose outputs are the
@@ -263,13 +346,26 @@ impl Inner {
         let out = s
             .run(ort::inputs!["memory" => f32t(&[1, memory.1, c.decoder_dim], memory.0)?])
             .map_err(err)?;
-        let k = out["k_cross"].try_extract_tensor::<f32>().map_err(err)?.1.to_vec();
-        let v = out["v_cross"].try_extract_tensor::<f32>().map_err(err)?.1.to_vec();
+        let k = out["k_cross"]
+            .try_extract_tensor::<f32>()
+            .map_err(err)?
+            .1
+            .to_vec();
+        let v = out["v_cross"]
+            .try_extract_tensor::<f32>()
+            .map_err(err)?
+            .1
+            .to_vec();
         Ok((k, v, memory.1))
     }
 
     /// Greedy decoding with the self-attention cache.
-    fn decode(&self, k_cross: &[f32], v_cross: &[f32], mem_len: usize) -> std::result::Result<Vec<(usize, f32)>, String> {
+    fn decode(
+        &self,
+        k_cross: &[f32],
+        v_cross: &[f32],
+        mem_len: usize,
+    ) -> std::result::Result<Vec<(usize, f32)>, String> {
         let c = &self.cfg;
         if mem_len == 0 {
             return Ok(Vec::new());
@@ -296,8 +392,12 @@ impl Inner {
                 let (_, logits) = out["logits"].try_extract_tensor::<f32>().map_err(err)?;
                 argmax_logprob(logits)
             };
-            k_self = out.remove("out_k_self").ok_or("decoder has no out_k_self")?;
-            v_self = out.remove("out_v_self").ok_or("decoder has no out_v_self")?;
+            k_self = out
+                .remove("out_k_self")
+                .ok_or("decoder has no out_k_self")?;
+            v_self = out
+                .remove("out_v_self")
+                .ok_or("decoder has no out_v_self")?;
             if id as i64 == c.eos_id {
                 break;
             }
@@ -333,7 +433,13 @@ impl Backend<Inner> for OrtBackend<'_> {
         crate::probe::presence(a, self.platform)
     }
     fn open(&self, a: Accelerator) -> std::result::Result<Inner, String> {
-        Inner::open(self.dir, Loader { accelerator: a, threads: self.threads })
+        Inner::open(
+            self.dir,
+            Loader {
+                accelerator: a,
+                threads: self.threads,
+            },
+        )
     }
 }
 
@@ -341,10 +447,16 @@ impl Moonshine {
     /// Open a language of the model from the cache (it must be downloaded).
     pub fn open(cache: &Path, language: &str, opts: &Options) -> Result<Moonshine> {
         let pack = pack(language).ok_or_else(|| {
-            Error::Model(format!("Moonshine Tiny Streaming has no pack for {language:?}; have en, de"))
+            Error::Model(format!(
+                "Moonshine Tiny Streaming has no pack for {language:?}; have en, de"
+            ))
         })?;
         let dir = pack.locate(cache)?;
-        let backend = OrtBackend { dir: &dir, threads: opts.threads, platform: Platform::current() };
+        let backend = OrtBackend {
+            dir: &dir,
+            threads: opts.threads,
+            platform: Platform::current(),
+        };
         let verify = |m: &Inner| crate::canary::moonshine(m).map_err(|e| e.to_string());
         let (inner, selection) = select::select(opts.device, backend.platform, &backend, &verify)
             .map_err(|s| Error::Device(s.why()))?;
@@ -417,11 +529,29 @@ impl MoonshineSession {
         let out = s.run(inputs).map_err(err)?;
         let f = out["features"].try_extract_tensor::<f32>().map_err(err)?.1;
         self.features.extend_from_slice(f);
-        self.sample_buffer = out["sample_buffer_out"].try_extract_tensor::<f32>().map_err(err)?.1.to_vec();
-        self.sample_len = out["sample_len_out"].try_extract_tensor::<i64>().map_err(err)?.1[0];
-        self.conv1 = out["conv1_buffer_out"].try_extract_tensor::<f32>().map_err(err)?.1.to_vec();
-        self.conv2 = out["conv2_buffer_out"].try_extract_tensor::<f32>().map_err(err)?.1.to_vec();
-        self.frame_count = out["frame_count_out"].try_extract_tensor::<i64>().map_err(err)?.1[0];
+        self.sample_buffer = out["sample_buffer_out"]
+            .try_extract_tensor::<f32>()
+            .map_err(err)?
+            .1
+            .to_vec();
+        self.sample_len = out["sample_len_out"]
+            .try_extract_tensor::<i64>()
+            .map_err(err)?
+            .1[0];
+        self.conv1 = out["conv1_buffer_out"]
+            .try_extract_tensor::<f32>()
+            .map_err(err)?
+            .1
+            .to_vec();
+        self.conv2 = out["conv2_buffer_out"]
+            .try_extract_tensor::<f32>()
+            .map_err(err)?
+            .1
+            .to_vec();
+        self.frame_count = out["frame_count_out"]
+            .try_extract_tensor::<i64>()
+            .map_err(err)?
+            .1[0];
         Ok(())
     }
 
@@ -479,13 +609,19 @@ impl SpeechModel for Moonshine {
         &self.languages
     }
     fn session(&self, _language: Option<&str>) -> Result<Box<dyn CsttSession>> {
-        Ok(Box::new(MoonshineSession::new(self.inner.clone(), &self.languages[0])))
+        Ok(Box::new(MoonshineSession::new(
+            self.inner.clone(),
+            &self.languages[0],
+        )))
     }
 }
 
 /// Used by the canary: features in, a short summary of the encoder path out
 /// (the mean over positions of 16 values of the first layer's cross keys).
-pub(crate) fn encoder_summary(m: &Inner, features: &[f32]) -> std::result::Result<Vec<f32>, String> {
+pub(crate) fn encoder_summary(
+    m: &Inner,
+    features: &[f32],
+) -> std::result::Result<Vec<f32>, String> {
     let (k, _v, len) = m.encode(features)?;
     if len == 0 {
         return Err("encoder produced no frames".into());
@@ -520,5 +656,100 @@ pub(crate) fn reference(m: &Inner) -> Option<&'static [f32]> {
     }
 }
 
-const REFERENCE_EN: Option<&[f32]> = None;
-const REFERENCE_DE: Option<&[f32]> = None;
+const REFERENCE_EN: Option<&[f32]> = Some(&[
+    1.311574,
+    0.72084635,
+    -0.8266374,
+    0.09810268,
+    2.639055,
+    3.8101394,
+    -0.7432638,
+    -1.0532714,
+    1.9743228,
+    0.9920171,
+    -0.59647846,
+    -3.683138,
+    -0.54772127,
+    0.5615931,
+    -0.82200164,
+    -0.96743876,
+]);
+const REFERENCE_DE: Option<&[f32]> = Some(&[
+    0.40711686,
+    -0.4956085,
+    0.5946373,
+    -1.0564383,
+    0.1934916,
+    0.18667072,
+    -0.28113356,
+    2.7269015,
+    0.27254298,
+    0.8759483,
+    -0.026145868,
+    -0.25368235,
+    0.7747101,
+    -0.12323082,
+    -0.25869825,
+    0.41910258,
+]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::DeviceRequest;
+    use std::path::PathBuf;
+
+    fn cache() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models")
+    }
+
+    #[test]
+    fn vocabulary_text_follows_the_space_marker_and_byte_pieces() {
+        let mut tokens: Vec<Vec<u8>> = vec![b"<unk>".to_vec(), b"<s>".to_vec(), b"</s>".to_vec()];
+        tokens.push(b"<0xC3>".to_vec());
+        tokens.push(b"<0xBC>".to_vec());
+        tokens.push("\u{2581}Hall".as_bytes().to_vec());
+        tokens.push(b"o".to_vec());
+        let v = Vocab { tokens };
+        assert_eq!(v.text(&[5, 6]), "Hallo");
+        assert_eq!(v.text(&[3, 4]), "ü");
+        assert_eq!(v.text(&[1, 5, 2]), "Hall", "control tokens say nothing");
+    }
+
+    #[test]
+    fn flat_and_headed_tokenizer_files_parse() {
+        let flat = [3u8, b'a', b'b', b'c', 1, b'x'];
+        assert_eq!(
+            Vocab::parse(&flat).unwrap().tokens,
+            vec![b"abc".to_vec(), b"x".to_vec()]
+        );
+        let mut headed = vec![0xff, 0xff, b'B', b'T', b'O', b'K', 1, 0];
+        headed.extend(1u32.to_le_bytes());
+        headed.extend(0xFFFF_FFFFu32.to_le_bytes());
+        headed.extend([2, b'h', b'i', 1, b'z']);
+        assert_eq!(Vocab::parse(&headed).unwrap().tokens, vec![b"hi".to_vec()]);
+        assert!(Vocab::parse(&[5, b'a']).is_err());
+    }
+
+    /// With the model in `models/`: record what the CPU computes for the
+    /// canary (run with `--nocapture` to get the numbers for REFERENCE_*).
+    #[test]
+    fn canary_matches_the_recorded_reference() {
+        for (lang, want) in [("en", REFERENCE_EN), ("de", REFERENCE_DE)] {
+            let Ok(m) = Moonshine::open(
+                &cache(),
+                lang,
+                &Options::default().device("cpu".parse::<DeviceRequest>().unwrap()),
+            ) else {
+                eprintln!("model {lang} not in models/, skipped");
+                continue;
+            };
+            let f = crate::canary::features(64, encoder_dim(&m.inner));
+            let got = encoder_summary(&m.inner, &f).unwrap();
+            eprintln!("{lang}: {got:?}");
+            if let Some(w) = want {
+                assert!(crate::canary::cosine(&got, w) > 0.9999);
+            }
+        }
+    }
+}

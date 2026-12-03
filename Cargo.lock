@@ -263,6 +263,7 @@ version = "0.0.0"
 dependencies = [
  "cstt",
  "cstt-local",
+ "cstt-mic",
  "serde",
  "serde_json",
 ]

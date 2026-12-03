@@ -5,6 +5,7 @@
 
 mod cmdeval;
 mod noise;
+mod page;
 mod sets;
 mod wav;
 
@@ -30,18 +31,30 @@ fn options(args: &[String]) -> Options {
         .unwrap_or_else(|| "cpu".into())
         .parse()
         .expect("device");
-    Options::default()
-        .device(device)
-        .threads(arg(args, "--threads").and_then(|t| t.parse().ok()).unwrap_or(4))
+    Options::default().device(device).threads(
+        arg(args, "--threads")
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(4),
+    )
 }
 
 fn open_model(name: &str, opts: &Options) -> Result<Box<dyn SpeechModel>, String> {
     match name {
-        "moonshine-en" => Ok(Box::new(Moonshine::open(&cache_dir(), "en", opts).map_err(|e| e.to_string())?)),
-        "moonshine-de" => Ok(Box::new(Moonshine::open(&cache_dir(), "de", opts).map_err(|e| e.to_string())?)),
-        "whisper-tiny-en" => Ok(Box::new(Whisper::open(&cache_dir(), &["en"], opts).map_err(|e| e.to_string())?)),
-        "whisper-tiny-de" => Ok(Box::new(Whisper::open(&cache_dir(), &["de"], opts).map_err(|e| e.to_string())?)),
-        "whisper-tiny" => Ok(Box::new(Whisper::open(&cache_dir(), &["en", "de"], opts).map_err(|e| e.to_string())?)),
+        "moonshine-en" => Ok(Box::new(
+            Moonshine::open(&cache_dir(), "en", opts).map_err(|e| e.to_string())?,
+        )),
+        "moonshine-de" => Ok(Box::new(
+            Moonshine::open(&cache_dir(), "de", opts).map_err(|e| e.to_string())?,
+        )),
+        "whisper-tiny-en" => Ok(Box::new(
+            Whisper::open(&cache_dir(), &["en"], opts).map_err(|e| e.to_string())?,
+        )),
+        "whisper-tiny-de" => Ok(Box::new(
+            Whisper::open(&cache_dir(), &["de"], opts).map_err(|e| e.to_string())?,
+        )),
+        "whisper-tiny" => Ok(Box::new(
+            Whisper::open(&cache_dir(), &["en", "de"], opts).map_err(|e| e.to_string())?,
+        )),
         other => Err(format!("unknown model {other}")),
     }
 }
@@ -59,7 +72,10 @@ fn main() {
             let t0 = Instant::now();
             let m = open_model(&args[1], &opts).expect("model");
             eprintln!("load {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
-            for f in args[2..].iter().filter(|a| !a.starts_with("--") && a.ends_with(".wav")) {
+            for f in args[2..]
+                .iter()
+                .filter(|a| !a.starts_with("--") && a.ends_with(".wav"))
+            {
                 let pcm = load_clip(Path::new(f));
                 let t = Instant::now();
                 let tr: Transcript = m.transcribe(&pcm, None).expect("transcribe");
@@ -76,7 +92,15 @@ fn main() {
         Some("wer") => wer(&args),
         Some("listen") => listen(&args),
         Some("cmd") => cmd(&args),
-        _ => eprintln!("usage: cstt-eval transcribe <model> <wav>... | wer <model> <set> [--n N] [--snr dB] [--out file]"),
+        Some("mic") => mic(&args),
+        Some("page") => page::build(
+            &options(&args),
+            Path::new(&arg(&args, "--out").unwrap_or_else(|| "out/listen".into())),
+        ),
+        Some("fetch") => fetch(&args),
+        _ => eprintln!(
+            "usage: cstt-eval transcribe <model> <wav>... | wer <model> <set> [--n N] [--snr dB] [--out file]"
+        ),
     }
 }
 
@@ -96,7 +120,9 @@ fn wer(args: &[String]) {
     let opts = options(args);
     let model_name = &args[1];
     let set_name = &args[2];
-    let n: usize = arg(args, "--n").and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+    let n: usize = arg(args, "--n")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(usize::MAX);
     let snr: Option<f32> = arg(args, "--snr").and_then(|v| v.parse().ok());
     let clips = sets::fleurs(set_name, n);
     let t0 = Instant::now();
@@ -112,7 +138,9 @@ fn wer(args: &[String]) {
             pcm = noise::mix(&pcm, &nz[i % nz.len()].1, snr, i as u64);
         }
         let t = Instant::now();
-        let tr = model.transcribe(&pcm, c.lang.as_deref()).expect("transcribe");
+        let tr = model
+            .transcribe(&pcm, c.lang.as_deref())
+            .expect("transcribe");
         let dt = t.elapsed().as_secs_f64();
         let (e, w) = cstt::text::wer(&c.reference, &tr.text);
         errors += e;
@@ -142,13 +170,29 @@ fn wer(args: &[String]) {
 
 fn default_commands() -> cstt::CommandSet {
     cstt::CommandSet::new()
-        .command("next", &["next slide", "next", "go forward", "forward"], Some("en"))
-        .command("back", &["previous slide", "go back", "back", "backward"], Some("en"))
+        .command(
+            "next",
+            &["next slide", "next", "go forward", "forward"],
+            Some("en"),
+        )
+        .command(
+            "back",
+            &["previous slide", "go back", "back", "backward"],
+            Some("en"),
+        )
         .command("zoom_in", &["zoom in"], Some("en"))
         .command("zoom_out", &["zoom out"], Some("en"))
         .command("stop", &["stop"], Some("en"))
-        .command("next", &["weiter", "nächste Folie", "nächste", "vor"], Some("de"))
-        .command("back", &["zurück", "vorherige Folie", "vorherige"], Some("de"))
+        .command(
+            "next",
+            &["weiter", "nächste Folie", "nächste", "vor"],
+            Some("de"),
+        )
+        .command(
+            "back",
+            &["zurück", "vorherige Folie", "vorherige"],
+            Some("de"),
+        )
         .command("zoom_in", &["hineinzoomen", "vergrößern"], Some("de"))
         .command("zoom_out", &["herauszoomen", "verkleinern"], Some("de"))
         .command("stop", &["stopp", "halt"], Some("de"))
@@ -163,10 +207,15 @@ fn listen(args: &[String]) {
         Box::new(Moonshine::open(&cache, "en", &opts).expect("en")),
         Box::new(Moonshine::open(&cache, "de", &opts).expect("de")),
     ];
-    let mut l = cstt::Listener::new(Box::new(vad), models, cstt::ListenerOptions::default()).with_commands(default_commands());
+    let mut l = cstt::Listener::new(Box::new(vad), models, cstt::ListenerOptions::default())
+        .with_commands(default_commands());
     for f in args[1..].iter().filter(|a| a.ends_with(".wav")) {
         let w = wav::read(Path::new(f)).expect("wav");
-        println!("== {f} ({:.1}s at {} Hz)", w.samples.len() as f64 / w.rate as f64, w.rate);
+        println!(
+            "== {f} ({:.1}s at {} Hz)",
+            w.samples.len() as f64 / w.rate as f64,
+            w.rate
+        );
         let mut pos = 0usize;
         let chunk = (w.rate / 10) as usize;
         let mut silence = vec![0.0f32; w.rate as usize];
@@ -194,7 +243,27 @@ fn cmd(args: &[String]) {
     let snr: Option<f32> = arg(args, "--snr").and_then(|v| v.parse().ok());
     let n: usize = arg(args, "--n").and_then(|v| v.parse().ok()).unwrap_or(100);
     let (items, commands) = match set.as_str() {
+        "phrases-en" => cmdeval::phrases_en(),
+        "mswc-de" => (cmdeval::mswc_de(n), cmdeval::german_words_commands()),
         "speech-commands" => (cmdeval::speech_commands(n), cmdeval::words_commands()),
+        "stream-en" | "stream-de" => {
+            let commands = default_commands();
+            let minutes: f64 = arg(args, "--minutes")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(5.0);
+            (
+                cmdeval::speech_stream(&set[7..], minutes, &commands),
+                commands,
+            )
+        }
+        "noise" => (
+            cmdeval::noise_only(
+                arg(args, "--minutes")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(3.0),
+            ),
+            default_commands(),
+        ),
         other => panic!("unknown set {other}"),
     };
     let t0 = Instant::now();
@@ -204,18 +273,57 @@ fn cmd(args: &[String]) {
     let results = cmdeval::run(&mut l, &items, snr);
     let wall = t1.elapsed().as_secs_f64();
     let thresholds = [0.0f32, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9];
-    let scores: Vec<_> = thresholds.iter().map(|&t| cmdeval::score(&results, t)).collect();
+    if set.starts_with("stream") || set == "noise" {
+        for r in &results {
+            let audio_min = r.audio_s / 60.0;
+            println!(
+                "{}: {:.1} min, {} utterances, {} command fires (confidence {:?}); heard when fired: {:?}",
+                r.id,
+                audio_min,
+                r.utterances,
+                r.all_fires.len(),
+                r.all_fires
+                    .iter()
+                    .map(|f| (f.confidence * 100.0).round() / 100.0)
+                    .collect::<Vec<_>>(),
+                r.all_fires
+                    .iter()
+                    .map(|f| f.heard.clone())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    let scores: Vec<_> = thresholds
+        .iter()
+        .map(|&t| cmdeval::score(&results, t))
+        .collect();
     for s in &scores {
         println!(
             "thr {:.1}: correct {}/{} wrong {} missed {} | false alarms {}/{}",
             s.threshold, s.correct, s.positives, s.wrong, s.missed, s.false_alarms, s.negatives
         );
     }
-    let mut ms: Vec<f64> = results.iter().filter(|r| r.utterances > 0).map(|r| r.processing_ms).collect();
+    let mut ms: Vec<f64> = results
+        .iter()
+        .filter(|r| r.utterances > 0)
+        .map(|r| r.processing_ms)
+        .collect();
     ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let pct = |p: f64| ms.get(((ms.len() as f64 - 1.0) * p) as usize).copied().unwrap_or(0.0);
-    println!("processing after end of speech: median {:.0} ms, p95 {:.0} ms, max {:.0} ms ({} utterances); wall {:.1}s, load {:.0} ms, peak rss {:.0} MiB",
-        pct(0.5), pct(0.95), pct(1.0), ms.len(), wall, load_ms, peak_rss_mib());
+    let pct = |p: f64| {
+        ms.get(((ms.len() as f64 - 1.0) * p) as usize)
+            .copied()
+            .unwrap_or(0.0)
+    };
+    println!(
+        "processing after end of speech: median {:.0} ms, p95 {:.0} ms, max {:.0} ms ({} utterances); wall {:.1}s, load {:.0} ms, peak rss {:.0} MiB",
+        pct(0.5),
+        pct(0.95),
+        pct(1.0),
+        ms.len(),
+        wall,
+        load_ms,
+        peak_rss_mib()
+    );
     if let Some(out) = arg(args, "--out") {
         let doc = serde_json::json!({
             "pipeline": pipeline, "set": set, "snr_db": snr, "scores": scores, "items": results,
@@ -225,4 +333,61 @@ fn cmd(args: &[String]) {
         std::fs::create_dir_all(Path::new(&out).parent().unwrap_or(Path::new("."))).ok();
         std::fs::write(out, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
     }
+}
+
+/// Try it with your own microphone: `cstt-eval mic [--device auto|cpu|gpu]`.
+fn mic(args: &[String]) {
+    let opts = options(args);
+    let cache = cache_dir();
+    let vad = SileroVad::open(&cache).unwrap_or_else(|e| panic!("{e}"));
+    let models: Vec<Box<dyn SpeechModel>> = vec![
+        Box::new(Moonshine::open(&cache, "en", &opts).unwrap_or_else(|e| panic!("{e}"))),
+        Box::new(Moonshine::open(&cache, "de", &opts).unwrap_or_else(|e| panic!("{e}"))),
+    ];
+    let lo = cstt::ListenerOptions {
+        partials: true,
+        ..Default::default()
+    };
+    let mut l = cstt::Listener::new(Box::new(vad), models, lo).with_commands(default_commands());
+    let mic = cstt_mic::Microphone::open_default().unwrap_or_else(|e| panic!("{e}"));
+    eprintln!(
+        "listening on {:?} at {} Hz; commands: next/back/zoom in/zoom out/stop, weiter/zurück/...; Ctrl-C ends",
+        mic.device_name(),
+        mic.sample_rate()
+    );
+    let r = mic.run(&mut l, |e| {
+        match e {
+            cstt::Event::SpeechStarted => eprintln!("..."),
+            cstt::Event::Partial(t) => eprintln!("  [{}]", t.text),
+            cstt::Event::Command(c) => println!(
+                "COMMAND {} (heard {:?}, confidence {:.2}, {} ms after the end of speech)",
+                c.command.name,
+                c.command.heard,
+                c.command.confidence,
+                c.processing.as_millis()
+            ),
+            cstt::Event::Utterance(u) => println!("heard ({}): {}", u.model, u.transcript.text),
+            cstt::Event::SpeechEnded { .. } => {}
+        }
+        true
+    });
+    if let Err(e) = r {
+        eprintln!("{e}");
+    }
+}
+
+/// Download the models of the default selection into the cache (the one call
+/// that uses the network; running this command is the consent).
+fn fetch(args: &[String]) {
+    let mut models = cstt_local::Models::new(cache_dir());
+    if args.iter().any(|a| a == "--whisper") {
+        models = models.engine(cstt_local::Engine::Whisper);
+    }
+    eprintln!(
+        "downloading {:.1} MiB into {}",
+        models.size().unwrap() as f64 / 1048576.0,
+        cache_dir().display()
+    );
+    models.download().unwrap_or_else(|e| panic!("{e}"));
+    eprintln!("done");
 }

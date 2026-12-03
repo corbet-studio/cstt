@@ -14,8 +14,9 @@
 
 pub mod cache;
 mod canary;
-mod logmel;
 pub mod device;
+mod logmel;
+pub mod models;
 pub mod moonshine;
 mod ort_env;
 pub mod probe;
@@ -25,12 +26,11 @@ mod tensors;
 pub mod whisper;
 
 pub use device::{Accelerator, DeviceRequest};
+pub use models::{Engine, Models};
 pub use moonshine::Moonshine;
+pub use select::Selection;
 pub use silero::SileroVad;
 pub use whisper::Whisper;
-pub use select::Selection;
-
-
 
 /// How to run a model.
 #[derive(Clone, Debug)]
@@ -43,7 +43,10 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { device: DeviceRequest::Auto, threads: 4 }
+        Options {
+            device: DeviceRequest::Auto,
+            threads: 4,
+        }
     }
 }
 

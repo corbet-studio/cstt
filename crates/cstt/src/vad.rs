@@ -125,7 +125,9 @@ impl Segmenter {
             opts,
             frame_len,
             preroll: VecDeque::new(),
-            state: State::Idle { pending: Vec::new() },
+            state: State::Idle {
+                pending: Vec::new(),
+            },
         }
     }
 
@@ -139,7 +141,9 @@ impl Segmenter {
 
     pub fn reset(&mut self) {
         self.preroll.clear();
-        self.state = State::Idle { pending: Vec::new() };
+        self.state = State::Idle {
+            pending: Vec::new(),
+        };
     }
 
     /// Feed one frame with its speech probability.
@@ -153,8 +157,7 @@ impl Segmenter {
                 if p >= self.opts.threshold {
                     pending.push(frame.to_vec());
                     if pending.len() >= need {
-                        let mut audio: Vec<f32> =
-                            self.preroll.iter().flatten().copied().collect();
+                        let mut audio: Vec<f32> = self.preroll.iter().flatten().copied().collect();
                         let speech = pending.len() * self.frame_len;
                         audio.extend(pending.iter().flatten());
                         self.preroll.clear();
@@ -203,7 +206,9 @@ impl Segmenter {
                         speech_samples: *speech_samples,
                         silence_samples: *silence_samples,
                     };
-                    self.state = State::Idle { pending: Vec::new() };
+                    self.state = State::Idle {
+                        pending: Vec::new(),
+                    };
                     ev.push(end);
                 }
             }
@@ -229,8 +234,12 @@ mod tests {
 
     fn starts_ends(ev: &[SegEvent]) -> (usize, usize) {
         (
-            ev.iter().filter(|e| matches!(e, SegEvent::Start { .. })).count(),
-            ev.iter().filter(|e| matches!(e, SegEvent::End { .. })).count(),
+            ev.iter()
+                .filter(|e| matches!(e, SegEvent::Start { .. }))
+                .count(),
+            ev.iter()
+                .filter(|e| matches!(e, SegEvent::End { .. }))
+                .count(),
         )
     }
 
@@ -242,11 +251,19 @@ mod tests {
         p.extend(vec![0.0; 20]);
         let ev = run(&p, opts);
         assert_eq!(starts_ends(&ev), (1, 1));
-        let SegEvent::Start { audio } = &ev[0] else { panic!() };
+        let SegEvent::Start { audio } = &ev[0] else {
+            panic!()
+        };
         // 6 frames of pre-roll (192 ms) plus 3 confirming frames (96 ms).
         assert_eq!(audio.len(), 9 * F);
         assert_eq!(audio[0], 14.0, "pre-roll starts at frame 14");
-        let SegEvent::End { speech_samples, silence_samples } = ev.last().unwrap() else { panic!() };
+        let SegEvent::End {
+            speech_samples,
+            silence_samples,
+        } = ev.last().unwrap()
+        else {
+            panic!()
+        };
         assert_eq!(*speech_samples, 30 * F);
         assert_eq!(*silence_samples, 7 * F, "224 ms of hangover");
     }
@@ -285,13 +302,18 @@ mod tests {
         p.extend(vec![0.0; 10]);
         let ev = run(&p, Default::default());
         assert_eq!(starts_ends(&ev), (1, 1));
-        let SegEvent::End { speech_samples, .. } = ev.last().unwrap() else { panic!() };
+        let SegEvent::End { speech_samples, .. } = ev.last().unwrap() else {
+            panic!()
+        };
         assert_eq!(*speech_samples, 26 * F);
     }
 
     #[test]
     fn long_speech_is_cut() {
-        let opts = SegmenterOptions { max_utterance_ms: 1000, ..Default::default() };
+        let opts = SegmenterOptions {
+            max_utterance_ms: 1000,
+            ..Default::default()
+        };
         let p = vec![0.9; 100];
         let (s, e) = starts_ends(&run(&p, opts));
         assert!(s >= 2 && e >= 2, "{s} {e}");

@@ -7,7 +7,7 @@
 //! the one of `cmbd-local`).
 
 use crate::device::Accelerator;
-use ort::ep::{ExecutionProvider, ExecutionProviderDispatch};
+use ort::ep::ExecutionProviderDispatch;
 use ort::session::{Session, builder::GraphOptimizationLevel};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -160,7 +160,7 @@ impl Loader {
         let a = self.accelerator;
         let eps = providers(a).ok_or_else(|| format!("{a} is not compiled into this build"))?;
         let env = env()?;
-                let mut b = Session::builder(env).map_err(crate::tensors::err)?;
+        let mut b = Session::builder(env).map_err(crate::tensors::err)?;
         b = b
             .with_optimization_level(if a == Accelerator::Cpu {
                 GraphOptimizationLevel::Level3
@@ -169,15 +169,21 @@ impl Loader {
             })
             .map_err(crate::tensors::err)?;
         if self.threads > 0 {
-            b = b.with_intra_threads(self.threads).map_err(crate::tensors::err)?;
+            b = b
+                .with_intra_threads(self.threads)
+                .map_err(crate::tensors::err)?;
         }
         b = b.with_inter_threads(1).map_err(crate::tensors::err)?;
         if matches!(a, Accelerator::DirectMl | Accelerator::DirectMlNpu) {
             b = b.with_memory_pattern(false).map_err(crate::tensors::err)?;
-            b = b.with_parallel_execution(false).map_err(crate::tensors::err)?;
+            b = b
+                .with_parallel_execution(false)
+                .map_err(crate::tensors::err)?;
         }
         if !eps.is_empty() {
-            b = b.with_execution_providers(eps).map_err(crate::tensors::err)?;
+            b = b
+                .with_execution_providers(eps)
+                .map_err(crate::tensors::err)?;
         }
         b.commit_from_file(path)
             .map_err(|er| format!("{}: {er}", path.display()))

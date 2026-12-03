@@ -135,10 +135,10 @@ impl CommandSet {
         };
         let mut best: Option<CommandMatch> = None;
         for (name, p) in self.phrases() {
-            if let (Some(pl), Some(tl)) = (&p.language, &t.language) {
-                if pl != tl {
-                    continue;
-                }
+            if let (Some(pl), Some(tl)) = (&p.language, &t.language)
+                && pl != tl
+            {
+                continue;
             }
             let sim = span_similarity(&words, &p.key, opts.extra_words);
             if sim < opts.min_similarity {
@@ -152,10 +152,7 @@ impl CommandSet {
                 confidence: sim * certainty,
                 heard: t.text.clone(),
             };
-            if best
-                .as_ref()
-                .is_none_or(|b| m.confidence > b.confidence)
-            {
+            if best.as_ref().is_none_or(|b| m.confidence > b.confidence) {
                 best = Some(m);
             }
         }
@@ -198,28 +195,43 @@ mod tests {
 
     #[test]
     fn exact_and_punctuated_matches() {
-        let m = set().best_match(&heard("Next slide.", "en"), Default::default()).unwrap();
+        let m = set()
+            .best_match(&heard("Next slide.", "en"), Default::default())
+            .unwrap();
         assert_eq!((m.name.as_str(), m.phrase.as_str()), ("next", "next slide"));
         assert!((m.similarity - 1.0).abs() < 1e-6);
-        let m = set().best_match(&heard("Zurück!", "de"), Default::default()).unwrap();
+        let m = set()
+            .best_match(&heard("Zurück!", "de"), Default::default())
+            .unwrap();
         assert_eq!(m.name, "back");
     }
 
     #[test]
     fn umlaut_spellings_agree() {
-        let m = set().best_match(&heard("naechste folie", "de"), Default::default()).unwrap();
+        let m = set()
+            .best_match(&heard("naechste folie", "de"), Default::default())
+            .unwrap();
         assert_eq!(m.name, "next");
-        let m = set().best_match(&heard("zurueck", "de"), Default::default()).unwrap();
+        let m = set()
+            .best_match(&heard("zurueck", "de"), Default::default())
+            .unwrap();
         assert_eq!(m.name, "back");
     }
 
     #[test]
     fn phrases_stay_in_their_language() {
         // "weiter" heard by the English model is not the German command.
-        assert!(set().best_match(&heard("weiter", "en"), Default::default()).is_none());
+        assert!(
+            set()
+                .best_match(&heard("weiter", "en"), Default::default())
+                .is_none()
+        );
         // No language on the transcript: every phrase is a candidate.
         let t = Transcript::new("weiter", None);
-        assert_eq!(set().best_match(&t, Default::default()).unwrap().name, "next");
+        assert_eq!(
+            set().best_match(&t, Default::default()).unwrap().name,
+            "next"
+        );
     }
 
     #[test]
@@ -238,7 +250,11 @@ mod tests {
     #[test]
     fn small_slips_are_tolerated_large_ones_not() {
         let opts = MatchOptions::default();
-        assert!(set().best_match(&heard("next slides", "en"), opts).is_some());
+        assert!(
+            set()
+                .best_match(&heard("next slides", "en"), opts)
+                .is_some()
+        );
         assert!(set().best_match(&heard("nex slide", "en"), opts).is_some());
         assert!(set().best_match(&heard("text slime", "en"), opts).is_none());
         assert!(set().best_match(&heard("go black", "en"), opts).is_some());
@@ -248,7 +264,10 @@ mod tests {
     fn extra_words_are_opt_in() {
         let t = heard("okay next slide please", "en");
         assert!(set().best_match(&t, MatchOptions::default()).is_none());
-        let opts = MatchOptions { extra_words: 2, ..Default::default() };
+        let opts = MatchOptions {
+            extra_words: 2,
+            ..Default::default()
+        };
         let m = set().best_match(&t, opts).unwrap();
         assert_eq!(m.name, "next");
         assert!(m.similarity < 1.0 && m.similarity > 0.8);
@@ -258,9 +277,18 @@ mod tests {
     fn confidence_follows_the_model() {
         let mut t = heard("next slide.", "en");
         t.tokens = vec![
-            crate::Token { text: "next".into(), logprob: -0.1 },
-            crate::Token { text: " slide".into(), logprob: -2.3 },
-            crate::Token { text: ".".into(), logprob: -5.0 },
+            crate::Token {
+                text: "next".into(),
+                logprob: -0.1,
+            },
+            crate::Token {
+                text: " slide".into(),
+                logprob: -2.3,
+            },
+            crate::Token {
+                text: ".".into(),
+                logprob: -5.0,
+            },
         ];
         let m = set().best_match(&t, Default::default()).unwrap();
         assert!(m.confidence < 0.5 && m.confidence > 0.2, "{}", m.confidence);

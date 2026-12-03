@@ -33,7 +33,9 @@ fn mel_to_hz(m: f64) -> f64 {
 /// `[N_MELS][N_FFT / 2 + 1]` triangular filters with Slaney normalisation.
 pub fn mel_filters() -> Vec<Vec<f32>> {
     let bins = N_FFT / 2 + 1;
-    let fft_freqs: Vec<f64> = (0..bins).map(|i| i as f64 * 16000.0 / N_FFT as f64).collect();
+    let fft_freqs: Vec<f64> = (0..bins)
+        .map(|i| i as f64 * 16000.0 / N_FFT as f64)
+        .collect();
     let (lo, hi) = (hz_to_mel(0.0), hz_to_mel(8000.0));
     let pts: Vec<f64> = (0..N_MELS + 2)
         .map(|i| mel_to_hz(lo + (hi - lo) * i as f64 / (N_MELS + 1) as f64))
@@ -69,9 +71,14 @@ impl Default for LogMel {
 impl LogMel {
     pub fn new() -> Self {
         let window = (0..N_FFT)
-            .map(|i| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / N_FFT as f64).cos() as f32)
+            .map(|i| {
+                0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / N_FFT as f64).cos() as f32
+            })
             .collect();
-        LogMel { filters: mel_filters(), window }
+        LogMel {
+            filters: mel_filters(),
+            window,
+        }
     }
 
     /// `pcm` longer than 30 s is truncated.
@@ -107,7 +114,10 @@ impl LogMel {
                 continue;
             }
             for (i, b) in buf.iter_mut().enumerate() {
-                *b = Complex::new(self.window[i] * at(t as isize * HOP as isize + i as isize - 200), 0.0);
+                *b = Complex::new(
+                    self.window[i] * at(t as isize * HOP as isize + i as isize - 200),
+                    0.0,
+                );
             }
             fft.process(&mut buf);
             for (k, p) in power.iter_mut().enumerate() {
@@ -140,10 +150,20 @@ mod tests {
             assert!(band.iter().any(|&v| v > 0.0));
         }
         // The first band is centred near 40 Hz: bin 1.
-        let peak = f[0].iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0;
+        let peak = f[0]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap()
+            .0;
         assert!(peak <= 2, "{peak}");
         // The last band reaches the top of the range.
-        let peak = f[79].iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0;
+        let peak = f[79]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap()
+            .0;
         assert!(peak >= 190, "{peak}");
     }
 
@@ -163,7 +183,9 @@ mod tests {
         let m = lm.compute(&tone);
         assert_eq!(m.len(), N_MELS * FRAMES);
         let t = 50;
-        let best = (0..N_MELS).max_by(|&a, &b| m[a * FRAMES + t].partial_cmp(&m[b * FRAMES + t]).unwrap()).unwrap();
+        let best = (0..N_MELS)
+            .max_by(|&a, &b| m[a * FRAMES + t].partial_cmp(&m[b * FRAMES + t]).unwrap())
+            .unwrap();
         // 1000 Hz is mel 15 of 45.3 at 8000 Hz: about band 27 of 80.
         assert!((24..30).contains(&best), "{best}");
         // After the tone, the padding is the floor, clamped to max - 8.

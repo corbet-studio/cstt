@@ -41,10 +41,17 @@ pub struct SileroVad {
 impl SileroVad {
     pub fn open(cache: &Path) -> Result<SileroVad> {
         let dir = PACK.locate(cache)?;
-        let session = Loader { accelerator: Accelerator::Cpu, threads: 1 }
-            .load(&dir.join("silero_vad.onnx"))
-            .map_err(Error::Model)?;
-        Ok(SileroVad { session, state: vec![0.0; 2 * 128], context: vec![0.0; CONTEXT] })
+        let session = Loader {
+            accelerator: Accelerator::Cpu,
+            threads: 1,
+        }
+        .load(&dir.join("silero_vad.onnx"))
+        .map_err(Error::Model)?;
+        Ok(SileroVad {
+            session,
+            state: vec![0.0; 2 * 128],
+            context: vec![0.0; CONTEXT],
+        })
     }
 
     fn run(&mut self, frame: &[f32]) -> std::result::Result<f32, String> {
@@ -60,7 +67,11 @@ impl SileroVad {
             ])
             .map_err(err)?;
         let p = out["output"].try_extract_tensor::<f32>().map_err(err)?.1[0];
-        self.state = out["stateN"].try_extract_tensor::<f32>().map_err(err)?.1.to_vec();
+        self.state = out["stateN"]
+            .try_extract_tensor::<f32>()
+            .map_err(err)?
+            .1
+            .to_vec();
         self.context = input[input.len() - CONTEXT..].to_vec();
         Ok(p)
     }
@@ -73,7 +84,10 @@ impl Vad for SileroVad {
 
     fn probability(&mut self, frame: &[f32]) -> Result<f32> {
         if frame.len() != FRAME {
-            return Err(Error::Audio(format!("silero wants {FRAME} samples, got {}", frame.len())));
+            return Err(Error::Audio(format!(
+                "silero wants {FRAME} samples, got {}",
+                frame.len()
+            )));
         }
         self.run(frame).map_err(Error::Model)
     }

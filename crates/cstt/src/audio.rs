@@ -80,7 +80,11 @@ impl Resampler {
             for k in (c - half_in + 1)..=(c + half_in) {
                 let x = k as f64 - centre;
                 let w = 2.0 * self.cutoff * x;
-                let sinc = if w.abs() < 1e-9 { 1.0 } else { (pi * w).sin() / (pi * w) };
+                let sinc = if w.abs() < 1e-9 {
+                    1.0
+                } else {
+                    (pi * w).sin() / (pi * w)
+                };
                 let win = 0.5 + 0.5 * (pi * x / half_in as f64).cos();
                 let h = sinc * win;
                 let s = if k < 0 || (k as u64) < self.base {
@@ -144,7 +148,11 @@ mod tests {
             let y = resample(&x, rate);
             assert!((y.len() as i64 - 16_000).abs() <= 1, "{rate}: {}", y.len());
             let mid = &y[2000..14000];
-            assert!((rms(mid) - 0.7071).abs() < 0.02, "{rate}: {}", rms(mid));
+            assert!(
+                (rms(mid) - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.02,
+                "{rate}: {}",
+                rms(mid)
+            );
         }
     }
 
@@ -175,7 +183,10 @@ mod tests {
 
     #[test]
     fn mono_mixdown() {
-        assert_eq!(i16_to_mono(&[16384, -16384, 32767, 0], 2), vec![0.0, 0.49998474]);
+        assert_eq!(
+            i16_to_mono(&[16384, -16384, 32767, 0], 2),
+            vec![0.0, 0.49998474]
+        );
         assert_eq!(f32_to_mono(&[1.0, 0.0, 0.5, 0.5], 2), vec![0.5, 0.5]);
     }
 }

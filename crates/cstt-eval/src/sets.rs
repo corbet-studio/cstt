@@ -13,7 +13,8 @@ pub struct Clip {
     pub reference: String,
 }
 
-/// FLEURS test split (Google, CC BY 4.0): `fleurs-en` or `fleurs-de`. At most
+/// FLEURS test split (Google, CC BY 4.0): `fleurs-en` or `fleurs-de`, clips of
+/// at most 30 s. At most
 /// `n` clips, spread evenly through the split (deterministic).
 pub fn fleurs(set: &str, n: usize) -> Vec<Clip> {
     let lang = set.strip_prefix("fleurs-").unwrap_or("en");
@@ -26,7 +27,9 @@ pub fn fleurs(set: &str, n: usize) -> Vec<Clip> {
             continue;
         }
         let path = dir.join("wav/test").join(f[1]);
-        if path.exists() {
+        // Whisper takes 30 s at most; every model is scored on the same clips.
+        let samples: usize = f.get(5).and_then(|v| v.parse().ok()).unwrap_or(0);
+        if path.exists() && samples <= 30 * 16000 {
             all.push(Clip {
                 id: f[1].trim_end_matches(".wav").to_string(),
                 path,
@@ -39,7 +42,10 @@ pub fn fleurs(set: &str, n: usize) -> Vec<Clip> {
         return all;
     }
     let step = all.len() as f64 / n as f64;
-    (0..n).map(|i| (i as f64 * step) as usize).map(|i| all.swap_remove_clone(i)).collect()
+    (0..n)
+        .map(|i| (i as f64 * step) as usize)
+        .map(|i| all.swap_remove_clone(i))
+        .collect()
 }
 
 trait Pick {
@@ -49,6 +55,11 @@ trait Pick {
 impl Pick for Vec<Clip> {
     fn swap_remove_clone(&self, i: usize) -> Clip {
         let c = &self[i];
-        Clip { id: c.id.clone(), path: c.path.clone(), lang: c.lang.clone(), reference: c.reference.clone() }
+        Clip {
+            id: c.id.clone(),
+            path: c.path.clone(),
+            lang: c.lang.clone(),
+            reference: c.reference.clone(),
+        }
     }
 }

@@ -37,6 +37,8 @@ pub struct ItemResult {
     pub heard: String,
     pub utterances: usize,
     pub extra_fires: usize,
+    /// Every command that fired in this item (a stream has many).
+    pub all_fires: Vec<Fired>,
     pub processing_ms: f64,
     pub audio_s: f64,
 }
@@ -50,21 +52,174 @@ pub fn words_commands() -> CommandSet {
     c
 }
 
+/// The command set of the German word test: each word is its own command.
+pub fn german_words_commands() -> CommandSet {
+    let mut c = CommandSet::new();
+    for w in ["weiter", "zurück", "vor", "nein", "nächste", "rechts"] {
+        c = c.command(w, &[w], None);
+    }
+    c
+}
+
+/// German single words from the Multilingual Spoken Words Corpus (MLCommons,
+/// CC BY 4.0; read speech from Mozilla Common Voice, CC0), prepared by
+/// `tools/prepare-mswc-de.sh`: up to `per_class` clips of each command word
+/// and as many other words (3 times `per_class`) as negatives.
+pub fn mswc_de(per_class: usize) -> Vec<Item> {
+    let root = Path::new("data/mswc-de/wav");
+    let mut items = Vec::new();
+    for (dir, expect, cap) in [
+        ("weiter", Some("weiter"), per_class),
+        ("zurück", Some("zurück"), per_class),
+        ("vor", Some("vor"), per_class),
+        ("nein", Some("nein"), per_class),
+        ("nächste", Some("nächste"), per_class),
+        ("rechts", Some("rechts"), per_class),
+        ("_other_", None, per_class * 3),
+    ] {
+        let mut files: Vec<_> = std::fs::read_dir(root.join(dir))
+            .expect("run tools/prepare-mswc-de.sh")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "wav"))
+            .collect();
+        files.sort();
+        files.truncate(cap);
+        for p in files {
+            let w = wav::read(&p).expect("wav");
+            items.push(Item {
+                id: format!("{dir}/{}", p.file_name().unwrap().to_string_lossy()),
+                group: dir.trim_matches('_').to_string(),
+                pcm: cstt::audio::resample(&w.samples, w.rate),
+                expect: expect.map(str::to_string),
+            });
+        }
+    }
+    items
+}
+
+/// Two-word English commands built from Speech Commands words: "go" followed
+/// by "forward" or "backward" (the same speaker where the test split has both,
+/// else another speaker), a short pause between. Negatives: "go" followed by
+/// "left", "right", "up" or "down" (another phrase that is no command). These
+/// are **spliced recordings**, not natural phrases.
+pub fn phrases_en() -> (Vec<Item>, CommandSet) {
+    let root = Path::new("data/speech_commands/test");
+    let list = |dir: &str| -> Vec<std::path::PathBuf> {
+        let mut v: Vec<_> = std::fs::read_dir(root.join(dir))
+            .expect("run tools/fetch-data.sh")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "wav"))
+            .collect();
+        v.sort();
+        v
+    };
+    // Each recording is a second long with the word somewhere in it: cut it
+    // to the word (energy above 4 % of the peak) with 40 ms around it.
+    let load = |p: &Path| {
+        let w = wav::read(p).expect("wav");
+        let x = cstt::audio::resample(&w.samples, w.rate);
+        let peak = x.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
+        let first = x.iter().position(|v| v.abs() > 0.04 * peak).unwrap_or(0);
+        let last = x
+            .iter()
+            .rposition(|v| v.abs() > 0.04 * peak)
+            .unwrap_or(x.len() - 1);
+        x[first.saturating_sub(640)..(last + 640).min(x.len())].to_vec()
+    };
+    let speaker = |p: &Path| {
+        p.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .split('_')
+            .nth(1)
+            .unwrap_or("")
+            .to_string()
+    };
+    let word = |p: &Path| {
+        p.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .split('_')
+            .next()
+            .unwrap_or("")
+            .to_string()
+    };
+    let gos = list("go");
+    let pick_go = |sp: &str, i: usize| {
+        gos.iter()
+            .find(|g| speaker(g) == sp)
+            .cloned()
+            .unwrap_or_else(|| gos[i % gos.len()].clone())
+    };
+    let mut items = Vec::new();
+    let unknown = list("_unknown_");
+    for (i, p) in unknown
+        .iter()
+        .filter(|p| matches!(word(p).as_str(), "forward" | "backward"))
+        .enumerate()
+    {
+        let g = pick_go(&speaker(p), i);
+        let mut pcm = load(&g);
+        pcm.extend(vec![0.0f32; 160]);
+        pcm.extend(load(p));
+        let w = word(p);
+        items.push(Item {
+            id: format!("go {w} #{i}"),
+            group: format!("go-{w}"),
+            pcm,
+            expect: Some(if w == "forward" { "next" } else { "back" }.into()),
+        });
+    }
+    for (i, d) in ["left", "right", "up", "down"].iter().enumerate() {
+        for (j, p) in list(d).iter().take(6).enumerate() {
+            let g = pick_go(&speaker(p), i + j);
+            let mut pcm = load(&g);
+            pcm.extend(vec![0.0f32; 160]);
+            pcm.extend(load(p));
+            items.push(Item {
+                id: format!("go {d} #{j}"),
+                group: format!("go-{d}"),
+                pcm,
+                expect: None,
+            });
+        }
+    }
+    let commands = CommandSet::new()
+        .command("next", &["go forward"], Some("en"))
+        .command("back", &["go backward"], Some("en"));
+    (items, commands)
+}
+
 /// Speech Commands v0.02 test set (Warden 2018, CC BY 4.0): up to `per_class`
 /// clips of each of eight words, plus other words and silence as negatives.
 pub fn speech_commands(per_class: usize) -> Vec<Item> {
     let root = Path::new("data/speech_commands/test");
     let mut items = Vec::new();
     for (dir, expect) in [
-        ("stop", Some("stop")), ("go", Some("go")), ("up", Some("up")), ("down", Some("down")),
-        ("left", Some("left")), ("right", Some("right")), ("yes", Some("yes")), ("no", Some("no")),
-        ("_unknown_", None), ("_silence_", None),
+        ("stop", Some("stop")),
+        ("go", Some("go")),
+        ("up", Some("up")),
+        ("down", Some("down")),
+        ("left", Some("left")),
+        ("right", Some("right")),
+        ("yes", Some("yes")),
+        ("no", Some("no")),
+        ("_unknown_", None),
+        ("_silence_", None),
     ] {
-        let mut files: Vec<_> = std::fs::read_dir(root.join(dir)).expect("run tools/fetch-data.sh")
-            .flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "wav")).collect();
+        let mut files: Vec<_> = std::fs::read_dir(root.join(dir))
+            .expect("run tools/fetch-data.sh")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "wav"))
+            .collect();
         files.sort();
         let step = (files.len() as f64 / per_class as f64).max(1.0);
-        let picks: Vec<_> = (0..per_class.min(files.len())).map(|i| files[(i as f64 * step) as usize].clone()).collect();
+        let picks: Vec<_> = (0..per_class.min(files.len()))
+            .map(|i| files[(i as f64 * step) as usize].clone())
+            .collect();
         for p in picks {
             let w = wav::read(&p).expect("wav");
             items.push(Item {
@@ -120,15 +275,22 @@ pub fn run(listener: &mut Listener, items: &[Item], snr: Option<f32>) -> Vec<Ite
                 fires.push(ce);
             }
         }
-        fires.sort_by(|a, b| b.command.confidence.partial_cmp(&a.command.confidence).unwrap());
+        fires.sort_by(|a, b| {
+            b.command
+                .confidence
+                .partial_cmp(&a.command.confidence)
+                .unwrap()
+        });
         let extra = fires.len().saturating_sub(1);
-        let fired = fires.first().map(|f| Fired {
+        let to_fired = |f: &cstt::listener::CommandEvent| Fired {
             name: f.command.name.clone(),
             confidence: f.command.confidence,
             similarity: f.command.similarity,
             heard: f.command.heard.clone(),
             model: f.model.clone(),
-        });
+        };
+        let fired = fires.first().map(to_fired);
+        let all_fires: Vec<Fired> = fires.iter().map(to_fired).collect();
         out.push(ItemResult {
             id: it.id.clone(),
             group: it.group.clone(),
@@ -137,6 +299,7 @@ pub fn run(listener: &mut Listener, items: &[Item], snr: Option<f32>) -> Vec<Ite
             heard,
             utterances,
             extra_fires: extra,
+            all_fires,
             processing_ms: ms,
             audio_s: pcm.len() as f64 / 16000.0,
         });
@@ -157,7 +320,15 @@ pub struct Score {
 
 /// Outcome counts if only matches at or above `threshold` had fired.
 pub fn score(results: &[ItemResult], threshold: f32) -> Score {
-    let mut s = Score { threshold, positives: 0, correct: 0, wrong: 0, missed: 0, negatives: 0, false_alarms: 0 };
+    let mut s = Score {
+        threshold,
+        positives: 0,
+        correct: 0,
+        wrong: 0,
+        missed: 0,
+        negatives: 0,
+        false_alarms: 0,
+    };
     for r in results {
         let fired = r.fired.as_ref().filter(|f| f.confidence >= threshold);
         match (&r.expect, fired) {
@@ -182,19 +353,85 @@ pub fn pipeline(name: &str, opts: &cstt_local::Options) -> Vec<Box<dyn SpeechMod
             Box::new(cstt_local::Moonshine::open(&cache, "en", opts).expect("en")),
             Box::new(cstt_local::Moonshine::open(&cache, "de", opts).expect("de")),
         ],
-        "moonshine-en" => vec![Box::new(cstt_local::Moonshine::open(&cache, "en", opts).expect("en"))],
-        "whisper" => vec![Box::new(cstt_local::Whisper::open(&cache, &["en", "de"], opts).expect("whisper"))],
+        "moonshine-en" => vec![Box::new(
+            cstt_local::Moonshine::open(&cache, "en", opts).expect("en"),
+        )],
+        "whisper" => vec![Box::new(
+            cstt_local::Whisper::open(&cache, &["en", "de"], opts).expect("whisper"),
+        )],
         other => panic!("unknown pipeline {other}"),
     }
 }
 
 pub fn listener(pipeline_name: &str, opts: &cstt_local::Options, commands: CommandSet) -> Listener {
     let vad = cstt_local::SileroVad::open(&crate::cache_dir()).expect("silero");
-    let lo = ListenerOptions { min_confidence: 0.0, ..Default::default() };
+    let lo = ListenerOptions {
+        min_confidence: 0.0,
+        ..Default::default()
+    };
     Listener::new(Box::new(vad), pipeline(pipeline_name, opts), lo).with_commands(commands)
 }
 
 #[allow(dead_code)]
 pub fn unused() {
     let _ = sets::fleurs;
+}
+
+/// Phrases of the default command set, as plain words, for filtering ordinary
+/// speech so that it contains none of them.
+fn contains_command_word(text: &str, commands: &CommandSet) -> bool {
+    let t = format!(" {} ", cstt::text::normalize(text));
+    commands
+        .phrases()
+        .any(|(_, p)| t.contains(&format!(" {} ", p.key)))
+}
+
+/// Ordinary speech with no command in it: FLEURS clips of one language
+/// (`en` or `de`) whose text holds none of the command phrases, joined with
+/// pauses of 0.4 to 1.4 s into streams of `minutes` minutes. Returns one item
+/// per stream and the seconds of audio in total.
+pub fn speech_stream(lang: &str, minutes: f64, commands: &CommandSet) -> Vec<Item> {
+    let clips = sets::fleurs(&format!("fleurs-{lang}"), usize::MAX);
+    let mut pcm = Vec::new();
+    let mut state = 0x9e37_79b9u32;
+    let mut used = 0;
+    let target = (minutes * 60.0 * 16000.0) as usize;
+    // Spread through the split with a stride so that speakers and sentences vary.
+    let stride = 7usize;
+    let mut i = 0usize;
+    while pcm.len() < target && used < clips.len() {
+        let c = &clips[(i * stride) % clips.len()];
+        i += 1;
+        used += 1;
+        if contains_command_word(&c.reference, commands) {
+            continue;
+        }
+        let w = wav::read(&c.path).expect("wav");
+        pcm.extend(cstt::audio::resample(&w.samples, w.rate));
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let gap = 0.4 + (state >> 16) as f32 / 65536.0;
+        pcm.extend(vec![0.0f32; (gap * 16000.0) as usize]);
+    }
+    vec![Item {
+        id: format!("stream-{lang}-{minutes}min"),
+        group: format!("stream-{lang}"),
+        pcm,
+        expect: None,
+    }]
+}
+
+/// Background noise alone (DEMAND kitchen and cafeteria), `minutes` of each.
+pub fn noise_only(minutes: f64) -> Vec<Item> {
+    noise::load_all()
+        .into_iter()
+        .map(|(name, n)| {
+            let len = ((minutes * 60.0 * 16000.0) as usize).min(n.len());
+            Item {
+                id: format!("noise-{name}"),
+                group: format!("noise-{name}"),
+                pcm: n[..len].to_vec(),
+                expect: None,
+            }
+        })
+        .collect()
 }

@@ -18,7 +18,11 @@ impl Vad for FakeVad {
         512
     }
     fn probability(&mut self, frame: &[f32]) -> Result<f32> {
-        Ok(if frame.iter().any(|v| v.abs() > 0.01) { 1.0 } else { 0.0 })
+        Ok(if frame.iter().any(|v| v.abs() > 0.01) {
+            1.0
+        } else {
+            0.0
+        })
     }
     fn reset(&mut self) {}
 }

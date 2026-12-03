@@ -10,13 +10,13 @@
 //! the caller names one, otherwise detected among the languages this value
 //! was opened for.
 
+use crate::Options;
 use crate::cache::{FileSpec, Pack};
 use crate::device::{Accelerator, Platform};
 use crate::logmel::{self, LogMel};
 use crate::ort_env::{self, Loader};
 use crate::select::{self, Backend, Presence, Selection};
 use crate::tensors::{argmax_logprob, err, f32t, i64t};
-use crate::Options;
 use cstt::{Error, Result, Session as CsttSession, SpeechModel, Token, Transcript};
 use ort::session::Session;
 use ort::value::{DynValue, Tensor};
@@ -28,11 +28,36 @@ use tokenizers::Tokenizer;
 const BASE: &str = "https://huggingface.co/onnx-community/whisper-tiny/resolve/ff4177021cc41f7db950912b73ea4fdf7d01d8e7";
 
 static FILES: [FileSpec; 5] = [
-    FileSpec { name: "encoder.onnx", url_path: "onnx/encoder_model_int8.onnx", sha256: "03ff3c99ce804f79a42afd6212c9492eb75e55625926de66f8fc192e9567d336", size: 10124977 },
-    FileSpec { name: "decoder.onnx", url_path: "onnx/decoder_model_merged_int8.onnx", sha256: "25e807a962b6349356d0ea5d0dfe530b7e5bf0e2a484aeca0359d03143faddd3", size: 30719241 },
-    FileSpec { name: "tokenizer.json", url_path: "tokenizer.json", sha256: "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566", size: 2480466 },
-    FileSpec { name: "generation_config.json", url_path: "generation_config.json", sha256: "f5c67e5a4f7102f8cb4d058bc95da276bbc19eeec997267c3bb0f25ef68facd1", size: 3772 },
-    FileSpec { name: "config.json", url_path: "config.json", sha256: "46aeea0a406afbeb563fc8e59ca10609203df4299af6a83f73752fef369efd2d", size: 2243 },
+    FileSpec {
+        name: "encoder.onnx",
+        url_path: "onnx/encoder_model_int8.onnx",
+        sha256: "03ff3c99ce804f79a42afd6212c9492eb75e55625926de66f8fc192e9567d336",
+        size: 10124977,
+    },
+    FileSpec {
+        name: "decoder.onnx",
+        url_path: "onnx/decoder_model_merged_int8.onnx",
+        sha256: "25e807a962b6349356d0ea5d0dfe530b7e5bf0e2a484aeca0359d03143faddd3",
+        size: 30719241,
+    },
+    FileSpec {
+        name: "tokenizer.json",
+        url_path: "tokenizer.json",
+        sha256: "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566",
+        size: 2480466,
+    },
+    FileSpec {
+        name: "generation_config.json",
+        url_path: "generation_config.json",
+        sha256: "f5c67e5a4f7102f8cb4d058bc95da276bbc19eeec997267c3bb0f25ef68facd1",
+        size: 3772,
+    },
+    FileSpec {
+        name: "config.json",
+        url_path: "config.json",
+        sha256: "46aeea0a406afbeb563fc8e59ca10609203df4299af6a83f73752fef369efd2d",
+        size: 2243,
+    },
 ];
 
 /// Whisper Tiny multilingual, int8: 41.3 MiB with the tokenizer.
@@ -66,12 +91,22 @@ fn lock<T>(m: &Mutex<T>) -> std::result::Result<std::sync::MutexGuard<'_, T>, St
 }
 
 impl Inner {
-    fn open(dir: &Path, loader: Loader, languages: &[String]) -> std::result::Result<Inner, String> {
-        let genc: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("generation_config.json")).map_err(err)?).map_err(err)?;
+    fn open(
+        dir: &Path,
+        loader: Loader,
+        languages: &[String],
+    ) -> std::result::Result<Inner, String> {
+        let genc: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("generation_config.json")).map_err(err)?,
+        )
+        .map_err(err)?;
         let suppress = genc["suppress_tokens"]
             .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_u64().map(|x| x as usize)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_u64().map(|x| x as usize))
+                    .collect()
+            })
             .unwrap_or_default();
         let mut lang_ids = Vec::new();
         for l in languages {
@@ -83,7 +118,8 @@ impl Inner {
         Ok(Inner {
             encoder: Mutex::new(loader.load(&dir.join("encoder.onnx"))?),
             decoder: Mutex::new(loader.load(&dir.join("decoder.onnx"))?),
-            tokenizer: Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| e.to_string())?,
+            tokenizer: Tokenizer::from_file(dir.join("tokenizer.json"))
+                .map_err(|e| e.to_string())?,
             suppress,
             lang_ids,
             logmel: LogMel::new(),
@@ -96,7 +132,9 @@ impl Inner {
         let out = s
             .run(ort::inputs!["input_features" => f32t(&[1, logmel::N_MELS, logmel::FRAMES], mel)?])
             .map_err(err)?;
-        let (shape, d) = out["last_hidden_state"].try_extract_tensor::<f32>().map_err(err)?;
+        let (shape, d) = out["last_hidden_state"]
+            .try_extract_tensor::<f32>()
+            .map_err(err)?;
         if shape[1] as usize != ENC_LEN {
             return Err(format!("encoder returned {} frames", shape[1]));
         }
@@ -140,17 +178,21 @@ impl Inner {
         for l in 0..LAYERS {
             for kind in ["decoder", "encoder"] {
                 for kv in ["key", "value"] {
-                    inputs.push((format!("past_key_values.{l}.{kind}.{kv}").into(), empty(0)?.into()));
+                    inputs.push((
+                        format!("past_key_values.{l}.{kind}.{kv}").into(),
+                        empty(0)?.into(),
+                    ));
                 }
             }
         }
         let mut out = s.run(inputs).map_err(err)?;
         let vocab = out["logits"].try_extract_tensor::<f32>().map_err(err)?.0[2] as usize;
-        let take_last = |out: &ort::session::SessionOutputs| -> std::result::Result<Vec<f32>, String> {
-            let (shape, d) = out["logits"].try_extract_tensor::<f32>().map_err(err)?;
-            let n = shape[1] as usize;
-            Ok(d[(n - 1) * vocab..n * vocab].to_vec())
-        };
+        let take_last =
+            |out: &ort::session::SessionOutputs| -> std::result::Result<Vec<f32>, String> {
+                let (shape, d) = out["logits"].try_extract_tensor::<f32>().map_err(err)?;
+                let n = shape[1] as usize;
+                Ok(d[(n - 1) * vocab..n * vocab].to_vec())
+            };
         let mut logits = take_last(&out)?;
         let mut lang = lang;
         let mut past: HashMap<String, DynValue> = HashMap::new();
@@ -163,10 +205,16 @@ impl Inner {
             for l in 0..LAYERS {
                 for kv in ["key", "value"] {
                     let d = format!("{l}.decoder.{kv}");
-                    past.insert(d.clone(), out.remove(&format!("present.{d}")).ok_or("missing present")?);
+                    past.insert(
+                        d.clone(),
+                        out.remove(format!("present.{d}"))
+                            .ok_or("missing present")?,
+                    );
                     if first {
                         let name = format!("present.{l}.encoder.{kv}");
-                        let (shape, data) = out[name.as_str()].try_extract_tensor::<f32>().map_err(err)?;
+                        let (shape, data) = out[name.as_str()]
+                            .try_extract_tensor::<f32>()
+                            .map_err(err)?;
                         enc_kv.insert(
                             format!("{l}.encoder.{kv}"),
                             (shape.iter().map(|&x| x as usize).collect(), data.to_vec()),
@@ -183,7 +231,11 @@ impl Inner {
             let best = self
                 .lang_ids
                 .iter()
-                .max_by(|a, b| logits[a.1 as usize].partial_cmp(&logits[b.1 as usize]).unwrap())
+                .max_by(|a, b| {
+                    logits[a.1 as usize]
+                        .partial_cmp(&logits[b.1 as usize])
+                        .unwrap()
+                })
                 .ok_or("no languages")?
                 .clone();
             lang = best.0;
@@ -248,7 +300,9 @@ impl Inner {
                 let (shape, data) = &enc_kv[&e];
                 inputs.push((
                     format!("past_key_values.{e}").into(),
-                    Tensor::from_array((shape.clone(), data.clone())).map_err(err)?.into(),
+                    Tensor::from_array((shape.clone(), data.clone()))
+                        .map_err(err)?
+                        .into(),
                 ));
             }
         }
@@ -257,24 +311,25 @@ impl Inner {
 }
 
 /// Greedy decoding of a small Whisper can fall into a loop ("of the lecture of
-/// the lecture ..."). When the tail of `tokens` is a block of 1 to 12 tokens
-/// repeated four times in a row, keep one copy of the block and report that
-/// the decode should stop.
+/// the lecture ..."). When the tail of `tokens` is a block of 1 to 32 tokens
+/// repeated three times in a row (four times for a block of up to 3 tokens,
+/// which ordinary speech does produce), keep one copy of the block and report
+/// that the decode should stop.
 fn cut_repetition(tokens: &mut Vec<(i64, f32)>) -> bool {
-    const TIMES: usize = 4;
     let n = tokens.len();
-    for k in 1..=12usize {
-        if n < k * TIMES {
-            break;
+    for k in 1..=32usize {
+        let times = if k <= 3 { 4 } else { 3 };
+        if n < k * times {
+            continue;
         }
         let tail = &tokens[n - k..];
-        if (1..TIMES).all(|r| {
+        if (1..times).all(|r| {
             tokens[n - (r + 1) * k..n - r * k]
                 .iter()
                 .zip(tail)
                 .all(|(a, b)| a.0 == b.0)
         }) {
-            tokens.truncate(n - (TIMES - 1) * k);
+            tokens.truncate(n - (times - 1) * k);
             return true;
         }
     }
@@ -303,7 +358,14 @@ impl Backend<Inner> for OrtBackend<'_> {
         crate::probe::presence(a, self.platform)
     }
     fn open(&self, a: Accelerator) -> std::result::Result<Inner, String> {
-        Inner::open(self.dir, Loader { accelerator: a, threads: self.threads }, self.languages)
+        Inner::open(
+            self.dir,
+            Loader {
+                accelerator: a,
+                threads: self.threads,
+            },
+            self.languages,
+        )
     }
 }
 
@@ -313,7 +375,12 @@ impl Whisper {
     pub fn open(cache: &Path, languages: &[&str], opts: &Options) -> Result<Whisper> {
         let dir = PACK.locate(cache)?;
         let languages: Vec<String> = languages.iter().map(|s| s.to_string()).collect();
-        let backend = OrtBackend { dir: &dir, threads: opts.threads, platform: Platform::current(), languages: &languages };
+        let backend = OrtBackend {
+            dir: &dir,
+            threads: opts.threads,
+            platform: Platform::current(),
+            languages: &languages,
+        };
         let verify = |m: &Inner| -> std::result::Result<String, String> {
             let t: Vec<f32> = (0..16000).map(|i| 0.1 * (i as f32 * 0.07).sin()).collect();
             let h = m.encode(&t)?;
@@ -324,7 +391,11 @@ impl Whisper {
         };
         let (inner, selection) = select::select(opts.device, backend.platform, &backend, &verify)
             .map_err(|s| Error::Device(s.why()))?;
-        Ok(Whisper { languages, inner: Arc::new(inner), selection })
+        Ok(Whisper {
+            languages,
+            inner: Arc::new(inner),
+            selection,
+        })
     }
 
     pub fn selection(&self) -> &Selection {
@@ -363,7 +434,11 @@ impl CsttSession for WhisperSession {
                     logprob: lp,
                 })
                 .collect();
-            Ok(Transcript { text: text.trim().to_string(), language: Some(lang), tokens })
+            Ok(Transcript {
+                text: text.trim().to_string(),
+                language: Some(lang),
+                tokens,
+            })
         };
         run().map_err(Error::Model)
     }
@@ -377,10 +452,13 @@ impl SpeechModel for Whisper {
         &self.languages
     }
     fn session(&self, language: Option<&str>) -> Result<Box<dyn CsttSession>> {
-        if let Some(l) = language {
-            if !self.languages.iter().any(|x| x == l) {
-                return Err(Error::Model(format!("whisper was opened for {:?}, not {l}", self.languages)));
-            }
+        if let Some(l) = language
+            && !self.languages.iter().any(|x| x == l)
+        {
+            return Err(Error::Model(format!(
+                "whisper was opened for {:?}, not {l}",
+                self.languages
+            )));
         }
         Ok(Box::new(WhisperSession {
             inner: self.inner.clone(),
@@ -409,9 +487,24 @@ mod tests {
     }
 
     #[test]
+    fn a_long_block_repeated_three_times_is_a_loop() {
+        let block: Vec<i64> = (100..114).collect();
+        let mut ids = vec![1, 2];
+        for _ in 0..3 {
+            ids.extend(&block);
+        }
+        let mut t = toks(&ids);
+        assert!(cut_repetition(&mut t));
+        assert_eq!(t.len(), 2 + 14);
+    }
+
+    #[test]
     fn ordinary_text_is_left_alone() {
         let mut t = toks(&[1, 2, 3, 1, 2, 3, 1, 2, 3]);
-        assert!(!cut_repetition(&mut t), "three repeats are fine");
+        assert!(
+            !cut_repetition(&mut t),
+            "three repeats of three tokens are fine"
+        );
         let mut t = toks(&[1, 2, 3, 4, 5, 6, 7]);
         assert!(!cut_repetition(&mut t));
         assert_eq!(t.len(), 7);

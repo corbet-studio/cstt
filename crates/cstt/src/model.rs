@@ -60,10 +60,7 @@ impl Transcript {
 
     /// Lowest token log probability; 0 when there are no tokens.
     pub fn min_logprob(&self) -> f32 {
-        self.tokens
-            .iter()
-            .map(|t| t.logprob)
-            .fold(0.0f32, f32::min)
+        self.tokens.iter().map(|t| t.logprob).fold(0.0f32, f32::min)
     }
 }
 

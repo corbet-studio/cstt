@@ -87,17 +87,21 @@ impl Pack {
                 .call()
                 .map_err(|e| Error::Download(format!("{url}: {e}")))?;
             let mut body = resp.body_mut().as_reader();
-            let mut out = std::fs::File::create(&part).map_err(|e| Error::Download(e.to_string()))?;
+            let mut out =
+                std::fs::File::create(&part).map_err(|e| Error::Download(e.to_string()))?;
             let mut hasher = Sha256::new();
             let mut buf = vec![0u8; 1 << 16];
             let mut total = 0u64;
             loop {
-                let n = body.read(&mut buf).map_err(|e| Error::Download(format!("{url}: {e}")))?;
+                let n = body
+                    .read(&mut buf)
+                    .map_err(|e| Error::Download(format!("{url}: {e}")))?;
                 if n == 0 {
                     break;
                 }
                 hasher.update(&buf[..n]);
-                out.write_all(&buf[..n]).map_err(|e| Error::Download(e.to_string()))?;
+                out.write_all(&buf[..n])
+                    .map_err(|e| Error::Download(e.to_string()))?;
                 total += n as u64;
             }
             drop(out);
@@ -129,7 +133,10 @@ impl Pack {
             let bytes = std::fs::read(dir.join(f.name)).map_err(|e| Error::Model(e.to_string()))?;
             let got = hex(&Sha256::digest(&bytes));
             if got != f.sha256 {
-                return Err(Error::Model(format!("{}: checksum {got}, want {}", f.name, f.sha256)));
+                return Err(Error::Model(format!(
+                    "{}: checksum {got}, want {}",
+                    f.name, f.sha256
+                )));
             }
         }
         Ok(())
@@ -160,10 +167,25 @@ mod tests {
     use super::*;
 
     static FILES: [FileSpec; 2] = [
-        FileSpec { name: "a.bin", url_path: "a.bin", sha256: "00", size: 3 },
-        FileSpec { name: "b.bin", url_path: "x/b.bin", sha256: "00", size: 2 },
+        FileSpec {
+            name: "a.bin",
+            url_path: "a.bin",
+            sha256: "00",
+            size: 3,
+        },
+        FileSpec {
+            name: "b.bin",
+            url_path: "x/b.bin",
+            sha256: "00",
+            size: 2,
+        },
     ];
-    static PACK: Pack = Pack { id: "t", base_url: "http://example.invalid", files: &FILES, licence: "MIT" };
+    static PACK: Pack = Pack {
+        id: "t",
+        base_url: "http://example.invalid",
+        files: &FILES,
+        licence: "MIT",
+    };
 
     fn tmp(n: &str) -> PathBuf {
         let d = Path::new(env!("CARGO_MANIFEST_DIR"))
