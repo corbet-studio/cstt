@@ -11,12 +11,13 @@ Licensed under `LGPL-3.0-only WITH LGPL-3.0-linking-exception`; see `LICENSE.md`
 | Part | What |
 | --- | --- |
 | `crates/cstt` | The interface and everything model free: `Listener` (audio in, events out), voice activity segmentation, `CommandSet` matching, resampling, `SpeechModel`/`Vad` traits, fakes for tests. No runtime dependency; builds for `wasm32-unknown-unknown`. |
-| `crates/cstt-local` | Models on ONNX Runtime with device selection as in `cmbd` (`auto`, `gpu`, `npu`, `cpu`, a named accelerator; canary check; step-by-step fallback to the CPU): Moonshine Tiny Streaming (English, German), Whisper Tiny, Silero VAD. Model download on request, by checksum. |
+| `crates/cstt-local` | The model drivers on the common layer `chws` (device selection, the model store) and its ONNX back end `cnnx`: `auto`, `gpu`, `npu`, `cpu` or a named accelerator, canary check, step-by-step fallback to the CPU. Moonshine Tiny Streaming (English, German), Whisper Tiny, Silero VAD. Model download on request, by checksum. |
 | `crates/cstt-mic` | Optional: the default microphone natively (`cpal`) feeding a `Listener`. |
 | `crates/cstt-eval` | The measurement tool and the page generator (not for applications). |
 | `docs/SURVEY.md` | The candidate models, one table and one paragraph each. |
 | `docs/MEASUREMENTS.md` | What was measured, how, and the results. |
-| `docs/accelerators.md` | Device selection, what is shared with `cmbd`, what was verified. |
+| `docs/accelerators.md` | Device selection, what comes from chws, what was verified. |
+| `docs/CHWS-GAPS.md` | What cstt needed from chws and cnnx and did not find, with proposals. |
 
 ## Using it in ten lines
 
@@ -86,10 +87,10 @@ accuracy, and `docs/SURVEY.md` for the choice.
 
 `Options::default().device("auto".parse()?)` picks the best accelerator that
 opens and passes a canary, falling back step by step to the CPU, exactly the
-design of `cmbd-local` (`docs/accelerators.md`). The default build is CPU only
+design of `chws` (`docs/accelerators.md`). The default build is CPU only
 with the prebuilt static ONNX Runtime; features `webgpu`, `cuda`, `openvino`,
-`directml`, `coreml`, `migraphx`, `qnn`, `tensorrt` and `load-dynamic` are the
-same as in `cmbd-local`.
+`directml`, `coreml`, `migraphx`, `qnn`, `tensorrt` and `load-dynamic` are those of
+`cnnx`, forwarded.
 
 ## WebAssembly
 

@@ -14,15 +14,15 @@
 //! `quantized_26_11_07`) and the reference C++ in the Moonshine repository.
 
 use crate::Options;
-use crate::cache::{FileSpec, Pack};
-use crate::device::{Accelerator, Platform};
-use crate::ort_env::{self, Loader};
-use crate::select::{self, Backend, Presence, Selection};
-use crate::tensors::{argmax_logprob, err, f32t, i64t};
+use crate::cache::{FileSpec, Pack, PackExt};
+use crate::multi::Parts;
+use crate::tensors::{argmax_logprob, err, f32t, get_f32, get_i64, i64t, take};
+use chws::select::{self, Selection};
+use chws::tensor::Tensor;
+use chws::{OpenOptions, Platform, Session};
 use cstt::{Error, Result, Session as CsttSession, SpeechModel, Token, Transcript};
-use ort::session::Session;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const BASE: &str = "https://huggingface.co/moonshine-ai/moonshine-voice-assets/resolve/e318117203f245fda2ca0142db6b8c057d86671c/model";
 
@@ -165,13 +165,12 @@ pub fn pack(language: &str) -> Option<&'static Pack> {
 }
 
 #[derive(Clone, Debug)]
-struct Config {
-    encoder_dim: usize,
-    decoder_dim: usize,
+pub(crate) struct Config {
+    pub(crate) encoder_dim: usize,
     depth: usize,
     nheads: usize,
-    head_dim: usize,
-    vocab_size: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) vocab_size: usize,
     bos_id: i64,
     eos_id: i64,
     d_model_frontend: usize,
@@ -188,7 +187,6 @@ impl Config {
         };
         Ok(Config {
             encoder_dim: get("encoder_dim")? as usize,
-            decoder_dim: get("decoder_dim")? as usize,
             depth: get("depth")? as usize,
             nheads: get("nheads")? as usize,
             head_dim: get("head_dim")? as usize,
@@ -329,143 +327,141 @@ impl Vocab {
     }
 }
 
-/// An opened model: sessions on one accelerator.
+/// The six files of the model; each is a part of the one session.
+const PARTS: &[(&str, &str)] = &[
+    ("frontend", "frontend.model.ort"),
+    ("weights", "frontend.weights.ort"),
+    ("encoder", "encoder.ort"),
+    ("adapter", "adapter.ort"),
+    ("cross_kv", "cross_kv.ort"),
+    ("decoder", "decoder_kv.ort"),
+];
+
+/// The decoder's cross-attention keys and values for the encoded audio.
+pub(crate) struct Cross {
+    k: Tensor,
+    v: Tensor,
+    pub(crate) mem_len: usize,
+}
+
+/// Encoder, adapter and cross-attention projection for all features of an
+/// utterance, through the parts of `s`. Used by the driver and by the canary.
+pub(crate) fn encode_with(
+    s: &dyn Session,
+    c: &Config,
+    features: &[f32],
+) -> std::result::Result<Option<Cross>, String> {
+    let t = features.len() / c.encoder_dim;
+    if t == 0 {
+        return Ok(None);
+    }
+    let features = f32t(&[1, t, c.encoder_dim], features.to_vec())?;
+    let cache = f32t(
+        &[c.depth, 1, 16, c.encoder_dim],
+        vec![0.0; c.depth * 16 * c.encoder_dim],
+    )?;
+    let valid = f32t(&[16], vec![0.0; 16])?;
+    let mut out = s.run(
+        &[
+            ("encoder/features", &features),
+            ("encoder/cache", &cache),
+            ("encoder/cache_valid", &valid),
+        ],
+        &["encoder/encoded"],
+    )?;
+    let encoded = take(&mut out, "encoder/encoded")?;
+    let pos = i64t(&[1], vec![0])?;
+    let mut out = s.run(
+        &[("adapter/encoded", &encoded), ("adapter/pos_offset", &pos)],
+        &["adapter/memory"],
+    )?;
+    let memory = take(&mut out, "adapter/memory")?;
+    let mem_len = memory.shape.get(1).copied().unwrap_or(0);
+    if mem_len == 0 {
+        return Ok(None);
+    }
+    let mut out = s.run(
+        &[("cross_kv/memory", &memory)],
+        &["cross_kv/k_cross", "cross_kv/v_cross"],
+    )?;
+    Ok(Some(Cross {
+        k: take(&mut out, "cross_kv/k_cross")?,
+        v: take(&mut out, "cross_kv/v_cross")?,
+        mem_len,
+    }))
+}
+
+/// An opened model: the six files as one session on one accelerator.
 pub(crate) struct Inner {
     cfg: Config,
     vocab: Vocab,
-    frontend: Mutex<Session>,
-    frontend_weights: Vec<(String, Vec<usize>, Vec<f32>)>,
-    encoder: Mutex<Session>,
-    adapter: Mutex<Session>,
-    cross_kv: Mutex<Session>,
-    decoder: Mutex<Session>,
+    session: Box<dyn Session>,
+    /// The frontend's weight tensors, named as the frontend's inputs
+    /// (`frontend/...`), read once from the `weights` part.
+    frontend_weights: Vec<(String, Tensor)>,
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::result::Result<std::sync::MutexGuard<'_, T>, String> {
-    m.lock().map_err(|_| "session lock poisoned".to_string())
+/// The frontend's weights: they ship as a second model whose outputs are the
+/// weight tensors; they are read once and passed as inputs on every run,
+/// named as the frontend's inputs (`frontend/...`). Part of the canary too,
+/// so an accelerator that cannot run the weights model is refused.
+pub(crate) fn load_weights(s: &dyn Session) -> std::result::Result<Vec<(String, Tensor)>, String> {
+    let names: Vec<String> = s
+        .outputs()
+        .into_iter()
+        .map(|i| i.name)
+        .filter(|n| n.starts_with("weights/"))
+        .collect();
+    let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+    Ok(s.run(&[], &wanted)?
+        .into_iter()
+        .map(|(n, t)| (n.replacen("weights/", "frontend/", 1), t))
+        .collect())
 }
 
 impl Inner {
-    fn open(dir: &Path, loader: Loader) -> std::result::Result<Inner, String> {
-        let cfg = Config::parse(
-            &std::fs::read_to_string(dir.join("streaming_config.json")).map_err(err)?,
-        )?;
-        let vocab = Vocab::parse(&std::fs::read(dir.join("tokenizer.bin")).map_err(err)?)?;
-        let frontend = loader.load(&dir.join("frontend.model.ort"))?;
-        // The frontend's weights ship as a second model whose outputs are the
-        // weight tensors; they are read once and passed as inputs on every run.
-        let mut weights_session = loader.load(&dir.join("frontend.weights.ort"))?;
-        let none: Vec<(std::borrow::Cow<str>, ort::session::SessionInputValue)> = Vec::new();
-        let outs = weights_session.run(none).map_err(err)?;
-        let mut frontend_weights = Vec::new();
-        for (name, v) in outs.iter() {
-            let (shape, data) = v.try_extract_tensor::<f32>().map_err(err)?;
-            frontend_weights.push((
-                name.to_string(),
-                shape.iter().map(|&d| d as usize).collect(),
-                data.to_vec(),
-            ));
-        }
-        drop(outs);
+    fn new(
+        cfg: Config,
+        vocab: Vocab,
+        session: Box<dyn Session>,
+    ) -> std::result::Result<Inner, String> {
+        let frontend_weights = load_weights(session.as_ref())?;
         Ok(Inner {
             cfg,
             vocab,
-            frontend: Mutex::new(frontend),
+            session,
             frontend_weights,
-            encoder: Mutex::new(loader.load(&dir.join("encoder.ort"))?),
-            adapter: Mutex::new(loader.load(&dir.join("adapter.ort"))?),
-            cross_kv: Mutex::new(loader.load(&dir.join("cross_kv.ort"))?),
-            decoder: Mutex::new(loader.load(&dir.join("decoder_kv.ort"))?),
         })
     }
 
-    /// Encoder, adapter and cross-attention projection for all features of an
-    /// utterance: `(k_cross, v_cross, memory_len)`.
-    fn encode(&self, features: &[f32]) -> std::result::Result<(Vec<f32>, Vec<f32>, usize), String> {
-        let c = &self.cfg;
-        let t = features.len() / c.encoder_dim;
-        if t == 0 {
-            return Ok((Vec::new(), Vec::new(), 0));
-        }
-        let (encoded, enc_len) = {
-            let mut s = lock(&self.encoder)?;
-            let out = s
-                .run(ort::inputs![
-                    "features" => f32t(&[1, t, c.encoder_dim], features.to_vec())?,
-                    "cache" => f32t(&[c.depth, 1, 16, c.encoder_dim], vec![0.0; c.depth * 16 * c.encoder_dim])?,
-                    "cache_valid" => f32t(&[16], vec![0.0; 16])?,
-                ])
-                .map_err(err)?;
-            let (shape, d) = out["encoded"].try_extract_tensor::<f32>().map_err(err)?;
-            (d.to_vec(), shape[1] as usize)
-        };
-        let memory = {
-            let mut s = lock(&self.adapter)?;
-            let out = s
-                .run(ort::inputs![
-                    "encoded" => f32t(&[1, enc_len, c.encoder_dim], encoded)?,
-                    "pos_offset" => i64t(&[1], vec![0])?,
-                ])
-                .map_err(err)?;
-            let (shape, d) = out["memory"].try_extract_tensor::<f32>().map_err(err)?;
-            (d.to_vec(), shape[1] as usize)
-        };
-        let mut s = lock(&self.cross_kv)?;
-        let out = s
-            .run(ort::inputs!["memory" => f32t(&[1, memory.1, c.decoder_dim], memory.0)?])
-            .map_err(err)?;
-        let k = out["k_cross"]
-            .try_extract_tensor::<f32>()
-            .map_err(err)?
-            .1
-            .to_vec();
-        let v = out["v_cross"]
-            .try_extract_tensor::<f32>()
-            .map_err(err)?
-            .1
-            .to_vec();
-        Ok((k, v, memory.1))
+    fn encode(&self, features: &[f32]) -> std::result::Result<Option<Cross>, String> {
+        encode_with(self.session.as_ref(), &self.cfg, features)
     }
 
     /// Greedy decoding with the self-attention cache.
-    fn decode(
-        &self,
-        k_cross: &[f32],
-        v_cross: &[f32],
-        mem_len: usize,
-    ) -> std::result::Result<Vec<(usize, f32)>, String> {
+    fn decode(&self, cross: &Cross) -> std::result::Result<Vec<(usize, f32)>, String> {
         let c = &self.cfg;
-        if mem_len == 0 {
-            return Ok(Vec::new());
-        }
-        let max_tokens = ((mem_len as f32 * 0.02 * 6.5).ceil() as usize).clamp(4, 448);
-        let mut s = lock(&self.decoder)?;
+        let max_tokens = ((cross.mem_len as f32 * 0.02 * 6.5).ceil() as usize).clamp(4, 448);
         let cache_shape = [c.depth, 1, c.nheads, 0, c.head_dim];
-        let mut k_self: ort::value::DynValue = f32t(&cache_shape, Vec::new())?.into_dyn();
-        let mut v_self: ort::value::DynValue = f32t(&cache_shape, Vec::new())?.into_dyn();
-        let cross_shape = [c.depth, 1, c.nheads, mem_len, c.head_dim];
+        let mut k_self = f32t(&cache_shape, Vec::new())?;
+        let mut v_self = f32t(&cache_shape, Vec::new())?;
         let mut token = c.bos_id;
         let mut out_tokens = Vec::new();
         for _ in 0..=max_tokens {
-            let mut out = s
-                .run(ort::inputs![
-                    "token" => i64t(&[1, 1], vec![token])?,
-                    "k_self" => k_self,
-                    "v_self" => v_self,
-                    "out_k_cross" => f32t(&cross_shape, k_cross.to_vec())?,
-                    "out_v_cross" => f32t(&cross_shape, v_cross.to_vec())?,
-                ])
-                .map_err(err)?;
-            let (id, lp) = {
-                let (_, logits) = out["logits"].try_extract_tensor::<f32>().map_err(err)?;
-                argmax_logprob(logits)
-            };
-            k_self = out
-                .remove("out_k_self")
-                .ok_or("decoder has no out_k_self")?;
-            v_self = out
-                .remove("out_v_self")
-                .ok_or("decoder has no out_v_self")?;
+            let tok = i64t(&[1, 1], vec![token])?;
+            let mut out = self.session.run(
+                &[
+                    ("decoder/token", &tok),
+                    ("decoder/k_self", &k_self),
+                    ("decoder/v_self", &v_self),
+                    ("decoder/out_k_cross", &cross.k),
+                    ("decoder/out_v_cross", &cross.v),
+                ],
+                &["decoder/logits", "decoder/out_k_self", "decoder/out_v_self"],
+            )?;
+            let (id, lp) = argmax_logprob(get_f32(&out, "decoder/logits")?);
+            k_self = take(&mut out, "decoder/out_k_self")?;
+            v_self = take(&mut out, "decoder/out_v_self")?;
             if id as i64 == c.eos_id {
                 break;
             }
@@ -490,13 +486,7 @@ impl Inner {
     /// (end of text, or a full stop, exclamation or question mark that ends
     /// it), summed over the two spellings "as given" and "first letter
     /// capitalised". Tokens come from [`Vocab::encode`].
-    fn phrase_probability(
-        &self,
-        k_cross: &[f32],
-        v_cross: &[f32],
-        mem_len: usize,
-        phrase: &str,
-    ) -> std::result::Result<f32, String> {
+    fn phrase_probability(&self, cross: &Cross, phrase: &str) -> std::result::Result<f32, String> {
         let mut spellings = vec![phrase.trim().to_string()];
         let mut cap = phrase.trim().chars();
         if let Some(f) = cap.next() {
@@ -512,7 +502,7 @@ impl Inner {
             };
             let mut input = vec![self.cfg.bos_id];
             input.extend(ids.iter().map(|&i| i as i64));
-            let logits = self.decode_forced(k_cross, v_cross, mem_len, &input)?;
+            let logits = self.decode_forced(cross, &input)?;
             let v = self.cfg.vocab_size;
             let mut lp = 0.0f32;
             for (pos, &tok) in ids.iter().enumerate() {
@@ -536,26 +526,24 @@ impl Inner {
     /// the logits of every position, `tokens.len() * vocab_size` numbers.
     fn decode_forced(
         &self,
-        k_cross: &[f32],
-        v_cross: &[f32],
-        mem_len: usize,
+        cross: &Cross,
         tokens: &[i64],
     ) -> std::result::Result<Vec<f32>, String> {
         let c = &self.cfg;
-        let mut s = lock(&self.decoder)?;
         let cache_shape = [c.depth, 1, c.nheads, 0, c.head_dim];
-        let cross_shape = [c.depth, 1, c.nheads, mem_len, c.head_dim];
-        let out = s
-            .run(ort::inputs![
-                "token" => i64t(&[1, tokens.len()], tokens.to_vec())?,
-                "k_self" => f32t(&cache_shape, Vec::new())?,
-                "v_self" => f32t(&cache_shape, Vec::new())?,
-                "out_k_cross" => f32t(&cross_shape, k_cross.to_vec())?,
-                "out_v_cross" => f32t(&cross_shape, v_cross.to_vec())?,
-            ])
-            .map_err(err)?;
-        let (_, d) = out["logits"].try_extract_tensor::<f32>().map_err(err)?;
-        Ok(d.to_vec())
+        let tok = i64t(&[1, tokens.len()], tokens.to_vec())?;
+        let empty = f32t(&cache_shape, Vec::new())?;
+        let out = self.session.run(
+            &[
+                ("decoder/token", &tok),
+                ("decoder/k_self", &empty),
+                ("decoder/v_self", &empty),
+                ("decoder/out_k_cross", &cross.k),
+                ("decoder/out_v_cross", &cross.v),
+            ],
+            &["decoder/logits"],
+        )?;
+        Ok(get_f32(&out, "decoder/logits")?.to_vec())
     }
 }
 
@@ -567,30 +555,6 @@ pub struct Moonshine {
     selection: Selection,
 }
 
-struct OrtBackend<'a> {
-    dir: &'a Path,
-    threads: usize,
-    platform: Platform,
-}
-
-impl Backend<Inner> for OrtBackend<'_> {
-    fn compiled(&self, a: Accelerator) -> bool {
-        ort_env::compiled(a)
-    }
-    fn presence(&self, a: Accelerator) -> Presence {
-        crate::probe::presence(a, self.platform)
-    }
-    fn open(&self, a: Accelerator) -> std::result::Result<Inner, String> {
-        Inner::open(
-            self.dir,
-            Loader {
-                accelerator: a,
-                threads: self.threads,
-            },
-        )
-    }
-}
-
 impl Moonshine {
     /// Open a language of the model from the cache (it must be downloaded).
     pub fn open(cache: &Path, language: &str, opts: &Options) -> Result<Moonshine> {
@@ -600,19 +564,35 @@ impl Moonshine {
             ))
         })?;
         let dir = pack.locate(cache)?;
-        let backend = OrtBackend {
-            dir: &dir,
-            threads: opts.threads,
-            platform: Platform::current(),
+        let model = |e: String| Error::Model(e);
+        let cfg = Config::parse(
+            &std::fs::read_to_string(dir.join("streaming_config.json"))
+                .map_err(|e| model(err(e)))?,
+        )
+        .map_err(model)?;
+        let vocab =
+            Vocab::parse(&std::fs::read(dir.join("tokenizer.bin")).map_err(|e| model(err(e)))?)
+                .map_err(model)?;
+        let onnx = cnnx::Cnnx::new();
+        let parts = Parts {
+            inner: &onnx,
+            files: PARTS,
         };
-        let verify = |m: &Inner| crate::canary::moonshine(m).map_err(|e| e.to_string());
-        let (inner, selection) = select::select(
+        let open = OpenOptions {
+            threads: opts.threads,
+            profile: None,
+        };
+        let verify = |s: &dyn Session| crate::canary::moonshine(s, &cfg);
+        let (session, selection) = select::select(
             crate::effective(opts.device),
-            backend.platform,
-            &backend,
+            Platform::current(),
+            &parts,
+            &dir.join("encoder.ort"),
+            &open,
             &verify,
         )
         .map_err(|s| Error::Device(s.why()))?;
+        let inner = Inner::new(cfg, vocab, session).map_err(model)?;
         Ok(Moonshine {
             id: format!("moonshine-tiny-streaming-{language}"),
             languages: vec![language.to_string()],
@@ -667,44 +647,41 @@ impl MoonshineSession {
         }
         let inner = self.inner.clone();
         let c = &inner.cfg;
-        let mut inputs: Vec<(std::borrow::Cow<str>, ort::session::SessionInputValue)> = ort::inputs![
-            "audio_chunk" => f32t(&[1, pcm.len()], pcm.to_vec())?,
-            "sample_buffer" => f32t(&[1, 79], self.sample_buffer.clone())?,
-            "sample_len" => i64t(&[1], vec![self.sample_len])?,
-            "conv1_buffer" => f32t(&[1, c.d_model_frontend, 4], self.conv1.clone())?,
-            "conv2_buffer" => f32t(&[1, c.c1, 4], self.conv2.clone())?,
-            "frame_count" => i64t(&[1], vec![self.frame_count])?,
+        let audio = f32t(&[1, pcm.len()], pcm.to_vec())?;
+        let sample_buffer = f32t(&[1, 79], self.sample_buffer.clone())?;
+        let sample_len = i64t(&[1], vec![self.sample_len])?;
+        let conv1 = f32t(&[1, c.d_model_frontend, 4], self.conv1.clone())?;
+        let conv2 = f32t(&[1, c.c1, 4], self.conv2.clone())?;
+        let frame_count = i64t(&[1], vec![self.frame_count])?;
+        let mut inputs: Vec<(&str, &Tensor)> = vec![
+            ("frontend/audio_chunk", &audio),
+            ("frontend/sample_buffer", &sample_buffer),
+            ("frontend/sample_len", &sample_len),
+            ("frontend/conv1_buffer", &conv1),
+            ("frontend/conv2_buffer", &conv2),
+            ("frontend/frame_count", &frame_count),
         ];
-        for (name, shape, data) in &inner.frontend_weights {
-            inputs.push((name.clone().into(), f32t(shape, data.clone())?.into()));
+        for (name, t) in &inner.frontend_weights {
+            inputs.push((name.as_str(), t));
         }
-        let mut s = lock(&inner.frontend)?;
-        let out = s.run(inputs).map_err(err)?;
-        let f = out["features"].try_extract_tensor::<f32>().map_err(err)?.1;
-        self.features.extend_from_slice(f);
-        self.sample_buffer = out["sample_buffer_out"]
-            .try_extract_tensor::<f32>()
-            .map_err(err)?
-            .1
-            .to_vec();
-        self.sample_len = out["sample_len_out"]
-            .try_extract_tensor::<i64>()
-            .map_err(err)?
-            .1[0];
-        self.conv1 = out["conv1_buffer_out"]
-            .try_extract_tensor::<f32>()
-            .map_err(err)?
-            .1
-            .to_vec();
-        self.conv2 = out["conv2_buffer_out"]
-            .try_extract_tensor::<f32>()
-            .map_err(err)?
-            .1
-            .to_vec();
-        self.frame_count = out["frame_count_out"]
-            .try_extract_tensor::<i64>()
-            .map_err(err)?
-            .1[0];
+        let out = inner.session.run(
+            &inputs,
+            &[
+                "frontend/features",
+                "frontend/sample_buffer_out",
+                "frontend/sample_len_out",
+                "frontend/conv1_buffer_out",
+                "frontend/conv2_buffer_out",
+                "frontend/frame_count_out",
+            ],
+        )?;
+        self.features
+            .extend_from_slice(get_f32(&out, "frontend/features")?);
+        self.sample_buffer = get_f32(&out, "frontend/sample_buffer_out")?.to_vec();
+        self.sample_len = get_i64(&out, "frontend/sample_len_out")?[0];
+        self.conv1 = get_f32(&out, "frontend/conv1_buffer_out")?.to_vec();
+        self.conv2 = get_f32(&out, "frontend/conv2_buffer_out")?.to_vec();
+        self.frame_count = get_i64(&out, "frontend/frame_count_out")?[0];
         Ok(())
     }
 
@@ -716,16 +693,18 @@ impl MoonshineSession {
         &mut self,
         phrases: &[String],
     ) -> std::result::Result<(Transcript, Vec<f32>), String> {
-        let (k, v, m) = self.inner.encode(&self.features)?;
-        let toks = self.inner.decode(&k, &v, m)?;
-        let mut probs = Vec::new();
-        if m > 0 {
-            for p in phrases {
-                probs.push(self.inner.phrase_probability(&k, &v, m, p)?);
+        let cross = self.inner.encode(&self.features)?;
+        let (toks, probs) = match &cross {
+            Some(c) => {
+                let toks = self.inner.decode(c)?;
+                let mut probs = Vec::new();
+                for p in phrases {
+                    probs.push(self.inner.phrase_probability(c, p)?);
+                }
+                (toks, probs)
             }
-        } else {
-            probs = vec![0.0; phrases.len()];
-        }
+            None => (Vec::new(), vec![0.0; phrases.len()]),
+        };
         let vocab = &self.inner.vocab;
         let ids: Vec<usize> = toks.iter().map(|t| t.0).collect();
         let tokens = toks
@@ -797,18 +776,17 @@ impl SpeechModel for Moonshine {
     }
 }
 
-/// Used by the canary: features in, a short summary of the encoder path out
+/// Used by the canary: a short summary of the encoder path for `features`
 /// (the mean over positions of 16 values of the first layer's cross keys).
 pub(crate) fn encoder_summary(
-    m: &Inner,
+    s: &dyn Session,
+    c: &Config,
     features: &[f32],
 ) -> std::result::Result<Vec<f32>, String> {
-    let (k, _v, len) = m.encode(features)?;
-    if len == 0 {
-        return Err("encoder produced no frames".into());
-    }
-    let c = &m.cfg;
-    // k is [depth, 1, nheads, len, head_dim]; layer 0, head 0 and 1.
+    let cross = encode_with(s, c, features)?.ok_or("encoder produced no frames")?;
+    let k = cross.k.as_f32().ok_or("cross keys are not f32")?;
+    let len = cross.mem_len;
+    // k is [depth, 1, nheads, len, head_dim]; layer 0, heads 0 and 1.
     let mut out = vec![0.0f32; 16];
     for (i, o) in out.iter_mut().enumerate() {
         let head = i / c.head_dim;
@@ -822,15 +800,10 @@ pub(crate) fn encoder_summary(
     Ok(out)
 }
 
-/// The input size the canary uses.
-pub(crate) fn encoder_dim(m: &Inner) -> usize {
-    m.cfg.encoder_dim
-}
-
 /// What the CPU computes for the canary input, per pack; `None` until
 /// recorded.
-pub(crate) fn reference(m: &Inner) -> Option<&'static [f32]> {
-    match m.cfg.vocab_size {
+pub(crate) fn reference(c: &Config) -> Option<&'static [f32]> {
+    match c.vocab_size {
         32768 => REFERENCE_EN,
         12288 => REFERENCE_DE,
         _ => None,
@@ -877,7 +850,7 @@ const REFERENCE_DE: Option<&[f32]> = Some(&[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::DeviceRequest;
+    use chws::DeviceRequest;
     use std::path::PathBuf;
 
     fn cache() -> PathBuf {
@@ -925,8 +898,9 @@ mod tests {
                 eprintln!("model {lang} not in models/, skipped");
                 continue;
             };
-            let f = crate::canary::features(64, encoder_dim(&m.inner));
-            let got = encoder_summary(&m.inner, &f).unwrap();
+            let c = &m.inner.cfg;
+            let f = crate::canary::features(64, c.encoder_dim);
+            let got = encoder_summary(m.inner.session.as_ref(), c, &f).unwrap();
             eprintln!("{lang}: {got:?}");
             if let Some(w) = want {
                 assert!(crate::canary::cosine(&got, w) > 0.9999);

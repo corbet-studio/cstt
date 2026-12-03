@@ -14,26 +14,22 @@ let speech = models.speech_models(&opts)?;               // each model records w
 `Moonshine::selection()` and `Whisper::selection()` return the record
 (`why()` prints one line per accelerator tried and the verdict).
 
-## What is shared with cmbd, and what would be extracted
+## Where the selection code lives
 
-| File in `cstt-local` | Relation to `cmbd-local` |
-| --- | --- |
-| `device.rs` (`Accelerator`, `DeviceRequest`, `plan`, platform ordering) | byte-identical copy except one comment line |
-| `probe.rs` (cheap look at device nodes) | byte-identical copy |
-| `select.rs` (walk the plan, open, verify, fall back, `Selection`) | copy made **generic over what is opened** (`Backend<R>`, `verify: &dyn Fn(&R)`), so it serves a pair of sessions as well as a runner; the tests were adapted |
-| `ort_env.rs` (provider table, `runtime_has`, session builder) | the provider table lines are a copy; the session builder is cstt's |
-
-cmbd was not changed. To share the code, three files would move into a common
-crate (say `corbet-accel`, no dependency on `ort` for `device`/`probe`/`select`,
-the `ort` provider table behind a feature): `device.rs`, `probe.rs` and the
-generic `select.rs`; `cmbd-local` would then implement `Backend<Box<dyn Runner>>`
-and keep only its runner and canary. The change in cmbd is mechanical (the
-`Runner` trait moves out of `select.rs`), which is why it was left to its owner.
+Device selection, the probe, the model store and the ONNX back end are the
+common layer `chws` and `cnnx` (https://git.corbet.ch/corbet-ai/chws.git, pinned
+by revision in the workspace `Cargo.toml`), shared with `cmbd` and `ctts`.
+`cstt-local` keeps only what is its own: the model drivers (`moonshine.rs`,
+`whisper.rs`, `silero.rs`), the DSP (`logmel.rs`), the canary, and `multi.rs`,
+which presents a model of several files as one session so that one canary covers
+the whole chain (see `docs/CHWS-GAPS.md` for what chws would need to make that
+unnecessary). The public paths `cstt_local::{device, probe, select}` are
+re-exports of chws.
 
 ## What the canary is here
 
-A fixed pseudo-random input goes through the Moonshine encoder and the
-cross-attention projection; 16 numbers of the result are compared with the
+A fixed pseudo-random input goes through the Moonshine encoder, the adapter and the
+cross-attention projection (and the frontend's weights model is run); 16 numbers of the result are compared with the
 numbers the CPU gave (recorded in `moonshine.rs`, checked by a test when the
 model is present), accepted at cosine 0.98. An accelerator whose answer differs
 is refused and the next one is tried. Whisper's canary checks that the encoder

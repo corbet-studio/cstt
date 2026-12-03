@@ -5,7 +5,7 @@
 //! but computes something else is refused, whatever the reason (a driver bug,
 //! an unsupported operator run wrongly, a quantisation path gone astray).
 
-use crate::moonshine::{self, Inner};
+use crate::moonshine::{self, Config};
 
 /// Deterministic pseudo-random features in `[-1, 1]` (a linear congruential
 /// generator, so every machine and build sees the same numbers).
@@ -31,15 +31,17 @@ pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
-/// Run the encoder path of Moonshine on the canary and compare it with the
-/// CPU's answer (kept in [`MOONSHINE_REFERENCE`] per pack).
-pub(crate) fn moonshine(m: &Inner) -> Result<String, String> {
-    let f = features(64, moonshine::encoder_dim(m));
-    let got = moonshine::encoder_summary(m, &f)?;
+/// Run the encoder path of Moonshine (encoder, adapter and cross-attention
+/// projection, whichever accelerator `s` is on) on the canary and compare it
+/// with the CPU's answer (kept per pack in `moonshine.rs`).
+pub(crate) fn moonshine(s: &dyn chws::Session, cfg: &Config) -> Result<String, String> {
+    moonshine::load_weights(s)?;
+    let f = features(64, cfg.encoder_dim);
+    let got = moonshine::encoder_summary(s, cfg, &f)?;
     if got.iter().any(|v| !v.is_finite()) {
         return Err("non-finite values".into());
     }
-    match moonshine::reference(m) {
+    match moonshine::reference(cfg) {
         Some(want) => {
             let c = cosine(&got, want);
             if c >= 0.98 {

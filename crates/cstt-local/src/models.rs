@@ -4,7 +4,7 @@
 //! The convenient front door: pick languages, download once, get a
 //! [`Listener`].
 
-use crate::cache::Pack;
+use crate::cache::{Pack, PackExt};
 use crate::{Moonshine, Options, SileroVad, Whisper, moonshine, silero, whisper};
 use cstt::{Error, Listener, ListenerOptions, Result, SpeechModel};
 use std::path::{Path, PathBuf};

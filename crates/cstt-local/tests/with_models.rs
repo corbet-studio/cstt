@@ -101,3 +101,52 @@ fn a_missing_cache_is_an_error_not_a_download() {
         Err(cstt::Error::NotCached(_))
     ));
 }
+
+/// The chws conformance suite on a cstt model: Silero VAD is one file, so the
+/// suite can open it itself on every accelerator this build has, check the
+/// back end's contract and that the devices agree. The inputs are the
+/// library's own: a frame of deterministic noise and a zero state.
+#[test]
+fn the_chws_conformance_suite_passes_on_silero() {
+    use chws::conformance::{Case, Tolerance, run_suite};
+    use chws::tensor::Tensor;
+    let models = Models::new(cache());
+    let Some(pack) = models.packs().ok().and_then(|p| p.first().copied()) else {
+        return;
+    };
+    let store = chws::store::Store::at(cache());
+    if !store.is_cached(pack) {
+        eprintln!("silero not in {}, skipped", cache().display());
+        return;
+    }
+    let mut x: u32 = 0x1234_5678;
+    let frame: Vec<f32> = (0..576)
+        .map(|_| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (((x >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0) * 0.1
+        })
+        .collect();
+    let case = Case {
+        name: "a frame of noise".into(),
+        inputs: vec![
+            ("input".into(), Tensor::f32(vec![1, 576], frame).unwrap()),
+            (
+                "state".into(),
+                Tensor::f32(vec![2, 1, 128], vec![0.0; 256]).unwrap(),
+            ),
+            ("sr".into(), Tensor::i64(vec![], vec![16000]).unwrap()),
+        ],
+        outputs: vec!["output".into(), "stateN".into()],
+        expected: vec![],
+    };
+    let report = run_suite(
+        &cnnx::Cnnx::new(),
+        chws::Platform::current(),
+        &store.path(pack, "silero_vad.onnx"),
+        &chws::OpenOptions::default(),
+        &[case],
+        Tolerance::SAME_WEIGHTS,
+    );
+    eprintln!("{report}");
+    report.assert_ok();
+}

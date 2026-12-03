@@ -145,6 +145,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "chws"
+version = "0.0.0"
+source = "git+https://git.corbet.ch/corbet-ai/chws.git?rev=8a4a2a0#8a4a2a001815a5af1c071bd4f0beaeba365cd678"
+dependencies = [
+ "sha2",
+ "ureq",
+]
+
+[[package]]
+name = "cnnx"
+version = "0.0.0"
+source = "git+https://git.corbet.ch/corbet-ai/chws.git?rev=8a4a2a0#8a4a2a001815a5af1c071bd4f0beaeba365cd678"
+dependencies = [
+ "chws",
+ "half",
+ "ort",
+]
+
+[[package]]
 name = "combine"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -244,6 +263,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
+name = "crunchy"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
+
+[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -272,13 +297,12 @@ dependencies = [
 name = "cstt-local"
 version = "0.0.0"
 dependencies = [
+ "chws",
+ "cnnx",
  "cstt",
- "ort",
  "rustfft",
  "serde_json",
- "sha2",
  "tokenizers",
- "ureq",
 ]
 
 [[package]]
@@ -506,6 +530,17 @@ name = "glob"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
+
+[[package]]
+name = "half"
+version = "2.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ea2d84b969582b4b1864a92dc5d27cd2b77b622a8d79306834f1be5ba20d84b"
+dependencies = [
+ "cfg-if",
+ "crunchy",
+ "zerocopy",
+]
 
 [[package]]
 name = "hashbrown"
@@ -916,6 +951,7 @@ version = "2.0.0-rc.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37c87aa7a90b7ff3e0fe36cccd475df8d67f15f07f4d6c370c4b38464232813c"
 dependencies = [
+ "half",
  "libloading",
  "ndarray",
  "ort-sys",

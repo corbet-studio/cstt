@@ -9,24 +9,30 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
+# Default: the CPU, with first-run model download and the prebuilt static ONNX
+# Runtime: a binary that needs nothing beside it but libc and libstdc++.
+# Accelerators are opt-in and are those of cnnx (see its documentation and
+# docs/accelerators.md): one line in the application's Cargo.toml, for example
+#   cstt-local = { ..., features = ["webgpu"] }
 default = ["download", "static-runtime"]
-download = ["dep:ureq"]
-webgpu = ["ort/webgpu"]
-cuda = ["ort/cuda"]
-tensorrt = ["ort/tensorrt"]
-directml = ["ort/directml"]
-coreml = ["ort/coreml"]
-openvino = ["ort/openvino"]
-migraphx = ["ort/migraphx"]
-qnn = ["ort/qnn"]
-load-dynamic = ["ort/load-dynamic"]
-static-runtime = ["ort/download-binaries", "ort/tls-rustls", "ort/copy-dylibs"]
+download = ["cnnx/download", "chws/download"]
+webgpu = ["cnnx/webgpu"]
+cuda = ["cnnx/cuda"]
+tensorrt = ["cnnx/tensorrt"]
+directml = ["cnnx/directml"]
+coreml = ["cnnx/coreml"]
+openvino = ["cnnx/openvino"]
+migraphx = ["cnnx/migraphx"]
+qnn = ["cnnx/qnn"]
+# Do not link ONNX Runtime; load `libonnxruntime` at run time (set
+# `ORT_DYLIB_PATH`).
+load-dynamic = ["cnnx/load-dynamic"]
+static-runtime = ["cnnx/static-runtime"]
 
 [dependencies]
+chws.workspace = true
+cnnx.workspace = true
 cstt.workspace = true
-ort = { version = "2.0.0-rc.15", default-features = false, features = ["std"] }
-serde_json.workspace = true
 rustfft = "6"
-sha2 = "0.10"
+serde_json.workspace = true
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
-ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }

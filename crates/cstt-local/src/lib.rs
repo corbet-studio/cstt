@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 // Copyright 2026 Julian Y. Richard Corbet
 
-//! cstt-local: speech recognition models on ONNX Runtime, on the best
-//! hardware the device has.
+//! cstt-local: speech recognition models on ONNX Runtime (through `cnnx`, the
+//! ONNX back end of `chws`), on the best hardware the device has.
 //!
 //! * [`moonshine`]: Moonshine Tiny Streaming, English (43 MiB) and German
 //!   (31 MiB), MIT.
@@ -14,21 +14,19 @@
 
 pub mod cache;
 mod canary;
-pub mod device;
 mod logmel;
 pub mod models;
 pub mod moonshine;
-mod ort_env;
-pub mod probe;
-pub mod select;
+mod multi;
 pub mod silero;
 mod tensors;
 pub mod whisper;
 
-pub use device::{Accelerator, DeviceRequest};
+// Hardware selection is chws; the modules keep their old paths.
+pub use chws::select::Selection;
+pub use chws::{Accelerator, DeviceRequest, device, probe, select};
 pub use models::{Engine, Models};
 pub use moonshine::Moonshine;
-pub use select::Selection;
 pub use silero::SileroVad;
 pub use whisper::Whisper;
 

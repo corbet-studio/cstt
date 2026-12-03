@@ -11,18 +11,17 @@
 //! was opened for.
 
 use crate::Options;
-use crate::cache::{FileSpec, Pack};
-use crate::device::{Accelerator, Platform};
+use crate::cache::{FileSpec, Pack, PackExt};
 use crate::logmel::{self, LogMel};
-use crate::ort_env::{self, Loader};
-use crate::select::{self, Backend, Presence, Selection};
-use crate::tensors::{argmax_logprob, err, f32t, i64t};
+use crate::multi::Parts;
+use crate::tensors::{argmax_logprob, err, f32t, get_f32, i64t, take};
+use chws::select::{self, Selection};
+use chws::tensor::{Data, Tensor};
+use chws::{OpenOptions, Platform, Session};
 use cstt::{Error, Result, Session as CsttSession, SpeechModel, Token, Transcript};
-use ort::session::Session;
-use ort::value::{DynValue, Tensor};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokenizers::Tokenizer;
 
 const BASE: &str = "https://huggingface.co/onnx-community/whisper-tiny/resolve/ff4177021cc41f7db950912b73ea4fdf7d01d8e7";
@@ -77,24 +76,53 @@ const HEADS: usize = 6;
 const HEAD_DIM: usize = 64;
 const ENC_LEN: usize = 1500;
 
+/// The two files of the model, parts of one session.
+const PARTS: &[(&str, &str)] = &[("encoder", "encoder.onnx"), ("decoder", "decoder.onnx")];
+
 pub(crate) struct Inner {
-    encoder: Mutex<Session>,
-    decoder: Mutex<Session>,
+    session: Box<dyn Session>,
     tokenizer: Tokenizer,
     suppress: Vec<usize>,
     lang_ids: Vec<(String, i64)>,
     logmel: LogMel,
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::result::Result<std::sync::MutexGuard<'_, T>, String> {
-    m.lock().map_err(|_| "session lock poisoned".to_string())
+/// The encoder on `pcm` (any length up to 30 s), through the parts of `s`.
+fn encode_with(
+    s: &dyn Session,
+    logmel: &LogMel,
+    pcm: &[f32],
+) -> std::result::Result<Tensor, String> {
+    let mel = f32t(&[1, logmel::N_MELS, logmel::FRAMES], logmel.compute(pcm))?;
+    let mut out = s.run(
+        &[("encoder/input_features", &mel)],
+        &["encoder/last_hidden_state"],
+    )?;
+    let hidden = take(&mut out, "encoder/last_hidden_state")?;
+    if hidden.shape.get(1) != Some(&ENC_LEN) {
+        return Err(format!("encoder returned {:?} frames", hidden.shape.get(1)));
+    }
+    Ok(hidden)
+}
+
+fn bool_t(v: bool) -> std::result::Result<Tensor, String> {
+    Tensor::new(vec![1], Data::Bool(vec![v])).map_err(err)
+}
+
+/// The names of the decoder's key/value inputs for layer `l`.
+fn kv_names(l: usize) -> impl Iterator<Item = (String, &'static str, &'static str)> {
+    ["decoder", "encoder"].into_iter().flat_map(move |kind| {
+        ["key", "value"]
+            .into_iter()
+            .map(move |kv| (format!("{l}.{kind}.{kv}"), kind, kv))
+    })
 }
 
 impl Inner {
-    fn open(
+    fn new(
         dir: &Path,
-        loader: Loader,
         languages: &[String],
+        session: Box<dyn Session>,
     ) -> std::result::Result<Inner, String> {
         let genc: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(dir.join("generation_config.json")).map_err(err)?,
@@ -116,8 +144,7 @@ impl Inner {
             lang_ids.push((l.clone(), id));
         }
         Ok(Inner {
-            encoder: Mutex::new(loader.load(&dir.join("encoder.onnx"))?),
-            decoder: Mutex::new(loader.load(&dir.join("decoder.onnx"))?),
+            session,
             tokenizer: Tokenizer::from_file(dir.join("tokenizer.json"))
                 .map_err(|e| e.to_string())?,
             suppress,
@@ -126,19 +153,65 @@ impl Inner {
         })
     }
 
-    fn encode(&self, pcm: &[f32]) -> std::result::Result<Vec<f32>, String> {
-        let mel = self.logmel.compute(pcm);
-        let mut s = lock(&self.encoder)?;
-        let out = s
-            .run(ort::inputs!["input_features" => f32t(&[1, logmel::N_MELS, logmel::FRAMES], mel)?])
-            .map_err(err)?;
-        let (shape, d) = out["last_hidden_state"]
-            .try_extract_tensor::<f32>()
-            .map_err(err)?;
-        if shape[1] as usize != ENC_LEN {
-            return Err(format!("encoder returned {} frames", shape[1]));
+    fn encode(&self, pcm: &[f32]) -> std::result::Result<Tensor, String> {
+        encode_with(self.session.as_ref(), &self.logmel, pcm)
+    }
+
+    /// One decoder call. `past` holds the key/value tensors of the calls so
+    /// far (empty on the first call, which also returns the encoder's);
+    /// returns the logits of the last position and keeps the new decoder
+    /// cache in `past`. `enc_kv` is filled by the first call.
+    fn call(
+        &self,
+        ids: &[i64],
+        hidden: &Tensor,
+        past: &mut HashMap<String, Tensor>,
+        enc_kv: &mut HashMap<String, Tensor>,
+        first: bool,
+    ) -> std::result::Result<Vec<f32>, String> {
+        let ids_t = i64t(&[1, ids.len()], ids.to_vec())?;
+        let cache_branch = bool_t(!first)?;
+        let empty = f32t(&[1, HEADS, 0, HEAD_DIM], Vec::new())?;
+        let mut names: Vec<(String, &Tensor)> = vec![
+            ("decoder/input_ids".to_string(), &ids_t),
+            ("decoder/encoder_hidden_states".to_string(), hidden),
+            ("decoder/use_cache_branch".to_string(), &cache_branch),
+        ];
+        let mut wanted = vec!["decoder/logits".to_string()];
+        for l in 0..LAYERS {
+            for (n, kind, _) in kv_names(l) {
+                let t: &Tensor = if first {
+                    &empty
+                } else if kind == "decoder" {
+                    past.get(&n).ok_or("missing past")?
+                } else {
+                    enc_kv.get(&n).ok_or("missing encoder cache")?
+                };
+                names.push((format!("decoder/past_key_values.{n}"), t));
+                if kind == "decoder" || first {
+                    wanted.push(format!("decoder/present.{n}"));
+                }
+            }
         }
-        Ok(d.to_vec())
+        let inputs: Vec<(&str, &Tensor)> = names.iter().map(|(n, t)| (n.as_str(), *t)).collect();
+        let wanted_refs: Vec<&str> = wanted.iter().map(String::as_str).collect();
+        let mut out = self.session.run(&inputs, &wanted_refs)?;
+        let logits = {
+            let t = crate::tensors::get(&out, "decoder/logits")?;
+            let vocab = *t.shape.last().ok_or("logits have no shape")?;
+            let n = t.shape.get(1).copied().unwrap_or(1);
+            get_f32(&out, "decoder/logits")?[(n - 1) * vocab..n * vocab].to_vec()
+        };
+        for l in 0..LAYERS {
+            for (n, kind, _) in kv_names(l) {
+                if kind == "decoder" {
+                    past.insert(n.clone(), take(&mut out, &format!("decoder/present.{n}"))?);
+                } else if first {
+                    enc_kv.insert(n.clone(), take(&mut out, &format!("decoder/present.{n}"))?);
+                }
+            }
+        }
+        Ok(logits)
     }
 
     /// Greedy decode. `language` is the language token to force, or `None`
@@ -146,19 +219,14 @@ impl Inner {
     /// the tokens with their log probabilities.
     fn decode(
         &self,
-        hidden: &[f32],
+        hidden: &Tensor,
         language: Option<&str>,
         max_tokens: usize,
     ) -> std::result::Result<(String, Vec<(i64, f32)>), String> {
-        let mut s = lock(&self.decoder)?;
-        let hidden_shape = [1usize, ENC_LEN, 384];
-        let empty = |dim: usize| -> std::result::Result<DynValue, String> {
-            Ok(f32t(&[1, HEADS, dim, HEAD_DIM], Vec::new())?.into_dyn())
-        };
         // Pass 1: the start token alone when the language is to be detected,
         // otherwise the whole forced prefix.
         let mut prefix = vec![SOT];
-        let lang = match language {
+        let mut lang = match language {
             Some(l) => {
                 let id = self
                     .lang_ids
@@ -170,62 +238,9 @@ impl Inner {
             }
             None => String::new(),
         };
-        let mut inputs: Vec<(std::borrow::Cow<str>, ort::session::SessionInputValue)> = ort::inputs![
-            "input_ids" => i64t(&[1, prefix.len()], prefix.clone())?,
-            "encoder_hidden_states" => f32t(&hidden_shape, hidden.to_vec())?,
-            "use_cache_branch" => Tensor::from_array(([1usize], vec![false])).map_err(err)?,
-        ];
-        for l in 0..LAYERS {
-            for kind in ["decoder", "encoder"] {
-                for kv in ["key", "value"] {
-                    inputs.push((
-                        format!("past_key_values.{l}.{kind}.{kv}").into(),
-                        empty(0)?.into(),
-                    ));
-                }
-            }
-        }
-        let mut out = s.run(inputs).map_err(err)?;
-        let vocab = out["logits"].try_extract_tensor::<f32>().map_err(err)?.0[2] as usize;
-        let take_last =
-            |out: &ort::session::SessionOutputs| -> std::result::Result<Vec<f32>, String> {
-                let (shape, d) = out["logits"].try_extract_tensor::<f32>().map_err(err)?;
-                let n = shape[1] as usize;
-                Ok(d[(n - 1) * vocab..n * vocab].to_vec())
-            };
-        let mut logits = take_last(&out)?;
-        let mut lang = lang;
-        let mut past: HashMap<String, DynValue> = HashMap::new();
-        let mut enc_kv: HashMap<String, (Vec<usize>, Vec<f32>)> = HashMap::new();
-        let harvest = |out: &mut ort::session::SessionOutputs,
-                       past: &mut HashMap<String, DynValue>,
-                       enc_kv: &mut HashMap<String, (Vec<usize>, Vec<f32>)>,
-                       first: bool|
-         -> std::result::Result<(), String> {
-            for l in 0..LAYERS {
-                for kv in ["key", "value"] {
-                    let d = format!("{l}.decoder.{kv}");
-                    past.insert(
-                        d.clone(),
-                        out.remove(format!("present.{d}"))
-                            .ok_or("missing present")?,
-                    );
-                    if first {
-                        let name = format!("present.{l}.encoder.{kv}");
-                        let (shape, data) = out[name.as_str()]
-                            .try_extract_tensor::<f32>()
-                            .map_err(err)?;
-                        enc_kv.insert(
-                            format!("{l}.encoder.{kv}"),
-                            (shape.iter().map(|&x| x as usize).collect(), data.to_vec()),
-                        );
-                    }
-                }
-            }
-            Ok(())
-        };
-        harvest(&mut out, &mut past, &mut enc_kv, true)?;
-        drop(out);
+        let mut past: HashMap<String, Tensor> = HashMap::new();
+        let mut enc_kv: HashMap<String, Tensor> = HashMap::new();
+        let mut logits = self.call(&prefix, hidden, &mut past, &mut enc_kv, true)?;
         if lang.is_empty() {
             // Language detection: the most likely of the opened languages.
             let best = self
@@ -241,9 +256,7 @@ impl Inner {
             lang = best.0;
             // Feed the rest of the prefix on the cache branch.
             let rest = [best.1, TRANSCRIBE, NO_TIMESTAMPS];
-            let mut o = self.step(&mut s, &rest, hidden, &mut past, &enc_kv)?;
-            logits = take_last(&o)?;
-            harvest(&mut o, &mut past, &mut enc_kv, false)?;
+            logits = self.call(&rest, hidden, &mut past, &mut enc_kv, false)?;
         }
         let mut tokens: Vec<(i64, f32)> = Vec::new();
         for step in 0..max_tokens {
@@ -271,42 +284,9 @@ impl Inner {
             if cut_repetition(&mut tokens) {
                 break;
             }
-            let mut o = self.step(&mut s, &[id as i64], hidden, &mut past, &enc_kv)?;
-            logits = take_last(&o)?;
-            harvest(&mut o, &mut past, &mut enc_kv, false)?;
+            logits = self.call(&[id as i64], hidden, &mut past, &mut enc_kv, false)?;
         }
         Ok((lang, tokens))
-    }
-
-    fn step<'s>(
-        &self,
-        s: &'s mut Session,
-        ids: &[i64],
-        hidden: &[f32],
-        past: &mut HashMap<String, DynValue>,
-        enc_kv: &HashMap<String, (Vec<usize>, Vec<f32>)>,
-    ) -> std::result::Result<ort::session::SessionOutputs<'s>, String> {
-        let mut inputs: Vec<(std::borrow::Cow<str>, ort::session::SessionInputValue)> = ort::inputs![
-            "input_ids" => i64t(&[1, ids.len()], ids.to_vec())?,
-            "encoder_hidden_states" => f32t(&[1, ENC_LEN, 384], hidden.to_vec())?,
-            "use_cache_branch" => Tensor::from_array(([1usize], vec![true])).map_err(err)?,
-        ];
-        for l in 0..LAYERS {
-            for kv in ["key", "value"] {
-                let d = format!("{l}.decoder.{kv}");
-                let v = past.remove(&d).ok_or("missing past")?;
-                inputs.push((format!("past_key_values.{d}").into(), v.into()));
-                let e = format!("{l}.encoder.{kv}");
-                let (shape, data) = &enc_kv[&e];
-                inputs.push((
-                    format!("past_key_values.{e}").into(),
-                    Tensor::from_array((shape.clone(), data.clone()))
-                        .map_err(err)?
-                        .into(),
-                ));
-            }
-        }
-        s.run(inputs).map_err(err)
     }
 }
 
@@ -343,59 +323,40 @@ pub struct Whisper {
     selection: Selection,
 }
 
-struct OrtBackend<'a> {
-    dir: &'a Path,
-    threads: usize,
-    platform: Platform,
-    languages: &'a [String],
-}
-
-impl Backend<Inner> for OrtBackend<'_> {
-    fn compiled(&self, a: Accelerator) -> bool {
-        ort_env::compiled(a)
-    }
-    fn presence(&self, a: Accelerator) -> Presence {
-        crate::probe::presence(a, self.platform)
-    }
-    fn open(&self, a: Accelerator) -> std::result::Result<Inner, String> {
-        Inner::open(
-            self.dir,
-            Loader {
-                accelerator: a,
-                threads: self.threads,
-            },
-            self.languages,
-        )
-    }
-}
-
 impl Whisper {
     /// Open from the cache for these languages (ISO 639-1; the model knows
     /// 99, detection chooses among the ones named here).
     pub fn open(cache: &Path, languages: &[&str], opts: &Options) -> Result<Whisper> {
         let dir = PACK.locate(cache)?;
         let languages: Vec<String> = languages.iter().map(|s| s.to_string()).collect();
-        let backend = OrtBackend {
-            dir: &dir,
-            threads: opts.threads,
-            platform: Platform::current(),
-            languages: &languages,
+        let onnx = cnnx::Cnnx::new();
+        let parts = Parts {
+            inner: &onnx,
+            files: PARTS,
         };
-        let verify = |m: &Inner| -> std::result::Result<String, String> {
+        let open = OpenOptions {
+            threads: opts.threads,
+            profile: None,
+        };
+        let logmel = LogMel::new();
+        let verify = |s: &dyn Session| -> std::result::Result<String, String> {
             let t: Vec<f32> = (0..16000).map(|i| 0.1 * (i as f32 * 0.07).sin()).collect();
-            let h = m.encode(&t)?;
-            if h.iter().any(|v| !v.is_finite()) {
+            let h = encode_with(s, &logmel, &t)?;
+            if h.as_f32().is_none_or(|v| v.iter().any(|x| !x.is_finite())) {
                 return Err("non-finite encoder output".into());
             }
             Ok("encoder finite".into())
         };
-        let (inner, selection) = select::select(
+        let (session, selection) = select::select(
             crate::effective(opts.device),
-            backend.platform,
-            &backend,
+            Platform::current(),
+            &parts,
+            &dir.join("encoder.onnx"),
+            &open,
             &verify,
         )
         .map_err(|s| Error::Device(s.why()))?;
+        let inner = Inner::new(&dir, &languages, session).map_err(Error::Model)?;
         Ok(Whisper {
             languages,
             inner: Arc::new(inner),

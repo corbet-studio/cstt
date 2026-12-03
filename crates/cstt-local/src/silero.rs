@@ -5,13 +5,11 @@
 //! 32 ms frame is a fraction of a millisecond of work, and a GPU round trip
 //! would cost more than it saves.
 
-use crate::cache::{FileSpec, Pack};
-use crate::device::Accelerator;
-use crate::ort_env::Loader;
-use crate::tensors::{err, f32t};
+use crate::cache::{FileSpec, Pack, PackExt};
+use crate::tensors::{err, f32t, get_f32};
+use chws::tensor::Tensor;
+use chws::{Accelerator, Backend, OpenOptions, Session};
 use cstt::{Error, Result, Vad};
-use ort::session::Session;
-use ort::value::Tensor;
 use std::path::Path;
 
 static FILES: [FileSpec; 1] = [FileSpec {
@@ -33,7 +31,7 @@ const FRAME: usize = 512;
 const CONTEXT: usize = 64;
 
 pub struct SileroVad {
-    session: Session,
+    session: Box<dyn Session>,
     state: Vec<f32>,
     context: Vec<f32>,
 }
@@ -41,12 +39,16 @@ pub struct SileroVad {
 impl SileroVad {
     pub fn open(cache: &Path) -> Result<SileroVad> {
         let dir = PACK.locate(cache)?;
-        let session = Loader {
-            accelerator: Accelerator::Cpu,
-            threads: 1,
-        }
-        .load(&dir.join("silero_vad.onnx"))
-        .map_err(Error::Model)?;
+        let session = cnnx::Cnnx::new()
+            .open(
+                &dir.join("silero_vad.onnx"),
+                Accelerator::Cpu,
+                &OpenOptions {
+                    threads: 1,
+                    profile: None,
+                },
+            )
+            .map_err(Error::Model)?;
         Ok(SileroVad {
             session,
             state: vec![0.0; 2 * 128],
@@ -58,20 +60,15 @@ impl SileroVad {
         let mut input = Vec::with_capacity(CONTEXT + FRAME);
         input.extend_from_slice(&self.context);
         input.extend_from_slice(frame);
-        let out = self
-            .session
-            .run(ort::inputs![
-                "input" => f32t(&[1, CONTEXT + FRAME], input.clone())?,
-                "state" => f32t(&[2, 1, 128], self.state.clone())?,
-                "sr" => Tensor::from_array((Vec::<usize>::new(), vec![16000i64])).map_err(err)?,
-            ])
-            .map_err(err)?;
-        let p = out["output"].try_extract_tensor::<f32>().map_err(err)?.1[0];
-        self.state = out["stateN"]
-            .try_extract_tensor::<f32>()
-            .map_err(err)?
-            .1
-            .to_vec();
+        let input_t = f32t(&[1, CONTEXT + FRAME], input.clone())?;
+        let state_t = f32t(&[2, 1, 128], self.state.clone())?;
+        let sr = Tensor::i64(Vec::new(), vec![16000]).map_err(err)?;
+        let out = self.session.run(
+            &[("input", &input_t), ("state", &state_t), ("sr", &sr)],
+            &["output", "stateN"],
+        )?;
+        let p = get_f32(&out, "output")?[0];
+        self.state = get_f32(&out, "stateN")?.to_vec();
         self.context = input[input.len() - CONTEXT..].to_vec();
         Ok(p)
     }
