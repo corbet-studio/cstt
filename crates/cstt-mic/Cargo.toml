@@ -1,0 +1,13 @@
+[package]
+name = "cstt-mic"
+description = "Optional helper: capture the default microphone natively and feed cstt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cstt.workspace = true
+cpal = "0.16"

@@ -1,0 +1,30 @@
+[package]
+name = "cstt-local"
+description = "cstt backend: Moonshine Tiny Streaming and Whisper Tiny on ONNX Runtime, on the best hardware the device has"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = ["download", "static-runtime"]
+download = ["dep:ureq"]
+webgpu = ["ort/webgpu"]
+cuda = ["ort/cuda"]
+tensorrt = ["ort/tensorrt"]
+directml = ["ort/directml"]
+coreml = ["ort/coreml"]
+openvino = ["ort/openvino"]
+migraphx = ["ort/migraphx"]
+qnn = ["ort/qnn"]
+load-dynamic = ["ort/load-dynamic"]
+static-runtime = ["ort/download-binaries", "ort/tls-rustls", "ort/copy-dylibs"]
+
+[dependencies]
+cstt.workspace = true
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std"] }
+serde_json.workspace = true
+sha2 = "0.10"
+ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }

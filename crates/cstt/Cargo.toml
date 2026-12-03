@@ -1,0 +1,10 @@
+[package]
+name = "cstt"
+description = "Speech to text interface: audio in, voice activity detection, spoken commands and transcription out; knows no model and no product"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
