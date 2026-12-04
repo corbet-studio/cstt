@@ -17,8 +17,8 @@ cstt = { path = "crates/cstt", version = "0.0.0" }
 cstt-local = { path = "crates/cstt-local", version = "0.0.0" }
 # The common layer below the model libraries: hardware selection, the model
 # store, the back-end interface (chws) and its ONNX back end (cnnx), pinned.
-chws = { git = "https://git.corbet.ch/corbet-ai/chws.git", rev = "f0cfdbd", default-features = false }
-cnnx = { git = "https://git.corbet.ch/corbet-ai/chws.git", rev = "f0cfdbd", default-features = false }
+chws = { git = "https://git.corbet.ch/corbet-ai/chws.git", rev = "3e5443b", default-features = false }
+cnnx = { git = "https://git.corbet.ch/corbet-ai/chws.git", rev = "3e5443b", default-features = false }
 
 # Dependencies are compiled optimised even in dev/test builds: running a speech
 # model in an unoptimised build is unusably slow.
